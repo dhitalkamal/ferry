@@ -4,7 +4,12 @@ import {
   b64uDecode,
   confirmCode,
   decrypt,
+  decryptBytes,
+  decryptMeta,
   encrypt,
+  encryptBytes,
+  encryptMeta,
+  fileAad,
   exportRoomKey,
   generateRoomKey,
   importRoomKey,
@@ -85,4 +90,51 @@ test("a grant opened with another rid or another requester fails", async () => {
   await assert.rejects(openGrant(req, "BBBBBBBBBBBBBBBBBBBBBB", grant.data));
   await assert.rejects(openGrant(await makeRequest(), RID, grant.data));
   await assert.rejects(openGrant(req, RID, "{}"));
+});
+
+test("encryptBytes/decryptBytes round trip for random bytes incl. empty", async () => {
+  const key = await generateRoomKey();
+  const aad = fileAad(RID);
+  for (const n of [0, 1, 15, 16, 1000, 70000]) {
+    const plain = new Uint8Array(n);
+    // getRandomValues takes at most 65536 bytes per call
+    for (let i = 0; i < n; i += 65536) crypto.getRandomValues(plain.subarray(i, Math.min(n, i + 65536)));
+    const sealed = await encryptBytes(key, aad, plain);
+    assert.equal(sealed.length, n + 12 + 16);
+    assert.deepEqual(await decryptBytes(key, aad, sealed), plain);
+    // a fresh iv per call
+    assert.notDeepEqual(await encryptBytes(key, aad, plain), sealed);
+  }
+});
+
+test("decryptBytes fails with wrong additional data, key, or a flipped byte", async () => {
+  const key = await generateRoomKey();
+  const sealed = await encryptBytes(key, fileAad(RID), new Uint8Array([1, 2, 3]));
+  await assert.rejects(decryptBytes(key, `${RID}:meta`, sealed));
+  await assert.rejects(decryptBytes(key, fileAad("BBBBBBBBBBBBBBBBBBBBBB"), sealed));
+  await assert.rejects(decryptBytes(await generateRoomKey(), fileAad(RID), sealed));
+  const bad = sealed.slice();
+  bad[bad.length - 1] ^= 1;
+  await assert.rejects(decryptBytes(key, fileAad(RID), bad));
+  await assert.rejects(decryptBytes(key, fileAad(RID), new Uint8Array(10)));
+});
+
+test("a file body cannot be opened as metadata", async () => {
+  const key = await generateRoomKey();
+  const meta = { name: "a.txt", type: "text/plain", size: 3 };
+  const asFile = await encryptBytes(key, fileAad(RID), new TextEncoder().encode(JSON.stringify(meta)));
+  let s = "";
+  for (const b of asFile) s += String.fromCharCode(b);
+  const b64 = btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  await assert.rejects(decryptMeta(key, RID, b64));
+});
+
+test("metadata round trip with a unicode file name", async () => {
+  const key = await generateRoomKey();
+  const meta = { name: "r\u00e9sum\u00e9 \u5831\u544a \ud83d\ude00.pdf", type: "application/pdf", size: 12345 };
+  const sealed = await encryptMeta(key, RID, meta);
+  assert.match(sealed, /^[A-Za-z0-9_-]+$/);
+  assert.deepEqual(await decryptMeta(key, RID, sealed), meta);
+  await assert.rejects(decryptMeta(key, "BBBBBBBBBBBBBBBBBBBBBB", sealed));
+  await assert.rejects(decryptMeta(await generateRoomKey(), RID, sealed));
 });

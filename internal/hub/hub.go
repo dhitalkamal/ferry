@@ -19,6 +19,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"wifi-clip/internal/files"
 	"wifi-clip/internal/pair"
 )
 
@@ -55,6 +56,9 @@ type Hub struct {
 
 	// Pairs holds the pairing codes.
 	Pairs *pair.Store
+
+	// Files, when set, supplies the file list sent to each joining client.
+	Files *files.Store
 
 	mu      sync.Mutex
 	rooms   map[string]*room  // rid -> room
@@ -147,6 +151,11 @@ func (h *Hub) joinLocked(rid, ipKey string, c *client) {
 	}
 	rm.clients[c.id] = c
 	c.enqueue(encode(Message{Type: "hello", From: c.id, Data: rid}))
+	if h.Files != nil {
+		// entries hold only ids and opaque strings; encode cannot fail
+		list, _ := json.Marshal(h.Files.List(rid))
+		c.enqueue(encode(Message{Type: "files", Data: string(list)}))
+	}
 	if rm.latest != nil {
 		c.enqueue(rm.latest)
 	}
@@ -214,6 +223,21 @@ func (h *Hub) relay(key string, from *client, raw []byte) {
 		if id != from.id {
 			c.enqueue(b)
 		}
+	}
+}
+
+// Broadcast sends a server-made message to every client of room rid. The
+// data is opaque to the hub.
+func (h *Hub) Broadcast(rid, typ, data string) {
+	b := encode(Message{Type: typ, Data: data})
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	rm := h.rooms[rid]
+	if rm == nil {
+		return
+	}
+	for _, c := range rm.clients {
+		c.enqueue(b)
 	}
 }
 

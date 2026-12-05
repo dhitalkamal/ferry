@@ -23,6 +23,13 @@
         <button type="submit">Join</button>
       </form>
     </div>
+    <section id="drop-zone" class="drop disabled" aria-label="Share a file">
+      <p>Drop a file here, up to 25 MiB. It is encrypted before it leaves this device and deleted after 24 hours.</p>
+      <input id="file-input" type="file" multiple hidden disabled>
+      <button id="pick-btn" type="button" disabled>Share a file</button>
+      <progress id="upload-bar" max="1" value="0" hidden></progress>
+    </section>
+    <ul id="file-list" class="file-list" aria-live="polite"></ul>
     <p id="notice" role="alert"></p>
     <section id="link-panel" hidden>
       <p class="code" id="link-code" aria-live="polite"></p>

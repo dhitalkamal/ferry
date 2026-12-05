@@ -1,0 +1,280 @@
+import { decryptBytes, decryptMeta, encryptBytes, encryptMeta, fileAad, type FileMeta } from "./crypto.js";
+
+// the server limit is 25 MiB of ciphertext, and encryption adds iv + tag
+const SEAL_OVERHEAD = 12 + 16;
+export const MAX_FILE_BYTES = 25 * 1024 * 1024 - SEAL_OVERHEAD;
+const MAX_NAME_CHARS = 200;
+const MAX_META_CHARS = 2048;
+
+export interface FileEntry {
+  id: string;
+  meta: string;
+  size: number;
+  expires: string;
+}
+
+export function formatSize(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
+export function formatLeft(ms: number): string {
+  if (ms <= 0) return "expired";
+  const hours = Math.floor(ms / 3_600_000);
+  if (hours >= 1) return `expires in ${hours} h`;
+  const mins = Math.ceil(ms / 60_000);
+  return `expires in ${mins} min`;
+}
+
+export interface FileEls {
+  zone: HTMLElement;
+  pick: HTMLButtonElement;
+  input: HTMLInputElement;
+  list: HTMLElement;
+  progress: HTMLProgressElement;
+  say: (msg: string) => void;
+}
+
+interface Row {
+  entry: FileEntry;
+  meta: FileMeta | null | undefined; // undefined: still decrypting
+}
+
+export class FileShare {
+  private rid = "";
+  private key: CryptoKey | null = null;
+  private rows = new Map<string, Row>();
+  private gen = 0; // bumped when rid or key change, so late decrypts are dropped
+  private queue: File[] = [];
+  private uploading = false;
+  private tick: number | undefined;
+
+  constructor(private els: FileEls) {
+    els.pick.addEventListener("click", () => els.input.click());
+    els.input.addEventListener("change", () => {
+      this.enqueue(Array.from(els.input.files ?? []));
+      els.input.value = "";
+    });
+    for (const t of ["dragenter", "dragover"]) {
+      els.zone.addEventListener(t, (ev) => {
+        ev.preventDefault();
+        if (this.key) els.zone.classList.add("over");
+      });
+    }
+    for (const t of ["dragleave", "drop"]) {
+      els.zone.addEventListener(t, () => els.zone.classList.remove("over"));
+    }
+    els.zone.addEventListener("drop", (ev) => {
+      ev.preventDefault();
+      this.enqueue(Array.from((ev as DragEvent).dataTransfer?.files ?? []));
+    });
+    // keeps "expires in" fresh and drops entries that ran out
+    this.tick = window.setInterval(() => this.render(), 30_000);
+    this.applyEnabled();
+  }
+
+  setRid(rid: string): void {
+    this.rid = rid;
+    this.gen++;
+    this.queue = [];
+    this.rows.clear();
+    this.render();
+  }
+
+  setKey(key: CryptoKey | null): void {
+    this.key = key;
+    this.gen++;
+    this.applyEnabled();
+    for (const r of this.rows.values()) this.decryptRow(r);
+    this.render();
+  }
+
+  setList(entries: FileEntry[]): void {
+    this.rows.clear();
+    for (const e of entries) this.addRow(e);
+    this.render();
+  }
+
+  add(entry: FileEntry): void {
+    this.addRow(entry);
+    this.render();
+  }
+
+  remove(id: string): void {
+    this.rows.delete(id);
+    this.render();
+  }
+
+  private addRow(entry: FileEntry): void {
+    const row: Row = { entry, meta: undefined };
+    this.rows.set(entry.id, row);
+    this.decryptRow(row);
+  }
+
+  private decryptRow(row: Row): void {
+    const key = this.key;
+    if (!key) {
+      row.meta = null;
+      return;
+    }
+    row.meta = undefined;
+    const my = this.gen;
+    decryptMeta(key, this.rid, row.entry.meta).then(
+      (m) => this.settle(my, row, m),
+      () => this.settle(my, row, null),
+    );
+  }
+
+  private settle(gen: number, row: Row, meta: FileMeta | null): void {
+    if (gen !== this.gen || this.rows.get(row.entry.id) !== row) return;
+    row.meta = meta;
+    this.render();
+  }
+
+  private applyEnabled(): void {
+    const on = this.key !== null;
+    this.els.pick.disabled = !on;
+    this.els.input.disabled = !on;
+    this.els.zone.classList.toggle("disabled", !on);
+  }
+
+  private enqueue(files: File[]): void {
+    if (!this.key) {
+      this.els.say("waiting for the room key; files cannot be shared yet");
+      return;
+    }
+    for (const f of files) {
+      if (f.size > MAX_FILE_BYTES) {
+        this.els.say(`${f.name} is over 25 MiB and was not sent`);
+        continue;
+      }
+      this.queue.push(f);
+    }
+    void this.pump();
+  }
+
+  private async pump(): Promise<void> {
+    if (this.uploading) return;
+    this.uploading = true;
+    try {
+      let f: File | undefined;
+      while ((f = this.queue.shift())) {
+        try {
+          await this.upload(f);
+        } catch (err) {
+          this.els.say(err instanceof Error ? err.message : "upload failed");
+        }
+      }
+    } finally {
+      this.uploading = false;
+      this.els.progress.hidden = true;
+    }
+  }
+
+  private async upload(file: File): Promise<void> {
+    const key = this.key;
+    const rid = this.rid;
+    const my = this.gen;
+    if (!key) throw new Error("waiting for the room key");
+    this.els.say("");
+    const name = Array.from(file.name).slice(0, MAX_NAME_CHARS).join("");
+    const meta = await encryptMeta(key, rid, { name, type: file.type, size: file.size });
+    if (meta.length > MAX_META_CHARS) throw new Error(`${file.name} has too long a name`);
+    const body = await encryptBytes(key, fileAad(rid), new Uint8Array(await file.arrayBuffer()));
+    if (my !== this.gen) throw new Error("room changed; upload cancelled");
+
+    const bar = this.els.progress;
+    bar.hidden = false;
+    bar.value = 0;
+    await new Promise<void>((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", `/api/rooms/${rid}/files`);
+      xhr.setRequestHeader("X-Meta", meta);
+      xhr.setRequestHeader("Content-Type", "application/octet-stream");
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable) bar.value = ev.loaded / ev.total;
+      };
+      xhr.onerror = () => reject(new Error(`could not upload ${name}: network error`));
+      xhr.onload = () => {
+        if (xhr.status === 201) resolve();
+        else if (xhr.status === 413) reject(new Error(`${name} is over 25 MiB and was not sent`));
+        else if (xhr.status === 507) reject(new Error("this room is full (20 files or 100 MiB); delete a file first"));
+        else reject(new Error(`could not upload ${name} (server said ${xhr.status})`));
+      };
+      xhr.send(body);
+    });
+  }
+
+  private async download(row: Row): Promise<void> {
+    const key = this.key;
+    const rid = this.rid;
+    if (!key || !row.meta) return;
+    try {
+      const resp = await fetch(`/api/rooms/${rid}/files/${row.entry.id}`, { cache: "no-store" });
+      if (!resp.ok) throw new Error(resp.status === 404 ? "the file has expired or was deleted" : "download failed");
+      const plain = await decryptBytes(key, fileAad(rid), new Uint8Array(await resp.arrayBuffer()));
+      const url = URL.createObjectURL(new Blob([plain], { type: "application/octet-stream" }));
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = row.meta.name;
+      document.body.append(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    } catch (err) {
+      this.els.say(err instanceof Error && err.message.startsWith("the file") ? err.message : "could not download or decrypt the file");
+    }
+  }
+
+  private async del(row: Row): Promise<void> {
+    try {
+      const resp = await fetch(`/api/rooms/${this.rid}/files/${row.entry.id}`, { method: "DELETE" });
+      if (!resp.ok && resp.status !== 404) throw new Error("delete failed");
+    } catch {
+      this.els.say("could not delete the file");
+    }
+    // the file-gone message updates the list for every device
+  }
+
+  private render(): void {
+    const now = Date.now();
+    const rows = Array.from(this.rows.values())
+      .filter((r) => Date.parse(r.entry.expires) > now)
+      .sort((a, b) => Date.parse(a.entry.expires) - Date.parse(b.entry.expires));
+    const items = rows.map((row) => {
+      const li = document.createElement("li");
+      const info = document.createElement("span");
+      info.className = "file-info";
+      const name = document.createElement("strong");
+      const sub = document.createElement("span");
+      sub.className = "file-sub";
+      const left = formatLeft(Date.parse(row.entry.expires) - now);
+      if (row.meta) {
+        name.textContent = row.meta.name;
+        sub.textContent = `${formatSize(row.meta.size)} - ${left}`;
+      } else if (row.meta === undefined) {
+        name.textContent = "...";
+        sub.textContent = left;
+      } else {
+        name.textContent = "encrypted file (no key)";
+        sub.textContent = `${formatSize(row.entry.size)} - ${left}`;
+      }
+      info.append(name, sub);
+      li.append(info);
+
+      const dl = document.createElement("button");
+      dl.type = "button";
+      dl.textContent = "Download";
+      dl.disabled = !row.meta;
+      dl.addEventListener("click", () => void this.download(row));
+      const rm = document.createElement("button");
+      rm.type = "button";
+      rm.textContent = "Delete";
+      rm.addEventListener("click", () => void this.del(row));
+      li.append(dl, rm);
+      return li;
+    });
+    this.els.list.replaceChildren(...items);
+  }
+}

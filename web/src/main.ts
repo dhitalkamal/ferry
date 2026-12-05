@@ -11,6 +11,7 @@ import {
   openGrant,
   type Request as KeyRequest,
 } from "./crypto.js";
+import { FileShare, type FileEntry } from "./files.js";
 import { decide } from "./keyplan.js";
 import { Socket } from "./socket.js";
 import { debounce, formatCode, formatCountdown, promptBox, setLock, setStatus, setText } from "./ui.js";
@@ -38,6 +39,11 @@ const notice = el("notice");
 const lock = el("lock");
 const waiting = el("waiting");
 const approvals = el("approvals");
+const dropZone = el("drop-zone");
+const pickBtn = el<HTMLButtonElement>("pick-btn");
+const fileInput = el<HTMLInputElement>("file-input");
+const fileList = el("file-list");
+const uploadBar = el<HTMLProgressElement>("upload-bar");
 
 // #room=<rid>&k=<key>; the fragment never goes to the server
 function parseHash(): { rid: string; k: string } | null {
@@ -86,7 +92,7 @@ function drawQR(canvas: HTMLCanvasElement, text: string): void {
   }
 }
 
-if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCanvas && codeForm && codeInput && notice && lock && waiting && approvals) {
+if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCanvas && codeForm && codeInput && notice && lock && waiting && approvals && dropZone && pickBtn && fileInput && fileList && uploadBar) {
   status.textContent = "connecting...";
   let peers = 1;
   let rid = "";
@@ -111,6 +117,25 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
     notice.textContent = msg;
   };
 
+  const share = new FileShare({
+    zone: dropZone,
+    pick: pickBtn,
+    input: fileInput,
+    list: fileList,
+    progress: uploadBar,
+    say,
+  });
+
+  const parseEntry = (data: string): FileEntry | null => {
+    try {
+      const e = JSON.parse(data) as Partial<FileEntry>;
+      if (typeof e.id !== "string" || typeof e.meta !== "string" || typeof e.size !== "number" || typeof e.expires !== "string") return null;
+      return { id: e.id, meta: e.meta, size: e.size, expires: e.expires };
+    } catch {
+      return null;
+    }
+  };
+
   const refreshStatus = (connected: boolean) => {
     setStatus(status, connected, peers, linked);
     leaveBtn.hidden = !linked;
@@ -132,6 +157,19 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
       if (m.type === "text") {
         incoming = m.data;
         void showIncoming();
+      } else if (m.type === "files") {
+        try {
+          const list = JSON.parse(m.data) as unknown;
+          const entries = Array.isArray(list) ? list.map((x) => parseEntry(JSON.stringify(x))) : [];
+          share.setList(entries.filter((e): e is FileEntry => e !== null));
+        } catch {
+          share.setList([]);
+        }
+      } else if (m.type === "file") {
+        const e = parseEntry(m.data);
+        if (e) share.add(e);
+      } else if (m.type === "file-gone") {
+        share.remove(m.data);
       } else if (m.type === "peers") {
         peers = Number(m.data) || 1;
         peersKnown = true;
@@ -144,6 +182,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
       } else if (m.type === "hello") {
         rid = m.data;
         peersKnown = false;
+        share.setRid(rid);
         void loadKey(rid);
         if (joiningCode) {
           joiningCode = false;
@@ -162,6 +201,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
 
   function applyKey(key: CryptoKey | null): void {
     roomKey = key;
+    share.setKey(key);
     clip!.readOnly = key === null;
     setLock(lock!, key !== null);
   }

@@ -1,0 +1,372 @@
+// Package files stores uploaded ciphertext blobs on disk. The server never
+// sees file contents or names: the browser encrypts both with the room key.
+package files
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	DefaultMaxBody  = 25 << 20
+	DefaultMaxFiles = 20
+	DefaultMaxTotal = 100 << 20
+	DefaultTTL      = 24 * time.Hour
+	maxMeta         = 2048
+	tmpPrefix       = ".tmp-"
+)
+
+var (
+	idPattern   = regexp.MustCompile(`^[A-Za-z0-9_-]{22}$`)
+	metaPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+)
+
+// Entry describes one stored blob. Meta is the browser's encrypted metadata,
+// passed through untouched.
+type Entry struct {
+	ID      string    `json:"id"`
+	Meta    string    `json:"meta"`
+	Size    int64     `json:"size"`
+	Expires time.Time `json:"expires"`
+}
+
+type roomFiles struct {
+	files   map[string]Entry
+	total   int64
+	pending int // uploads in flight, counted against the file limit
+}
+
+// Store keeps blobs in one directory and their index in memory.
+type Store struct {
+	MaxBody  int64
+	MaxFiles int
+	MaxTotal int64
+	TTL      time.Duration
+
+	// OnEvent is called after a change, with typ "file" (data is the Entry
+	// as JSON) or "file-gone" (data is the id). Set it before serving.
+	OnEvent func(rid, typ, data string)
+
+	dir string
+	now func() time.Time
+
+	mu    sync.Mutex
+	rooms map[string]*roomFiles
+}
+
+// New prepares dir and empties it of blobs from an earlier run: the index
+// lives in memory only, so old blobs could never be reached again. Only files
+// named like our own blobs and temp files are removed.
+func New(dir string, now func() time.Time) (*Store, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("create data dir: %w", err)
+	}
+	list, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, fmt.Errorf("read data dir: %w", err)
+	}
+	for _, de := range list {
+		name := de.Name()
+		if !de.Type().IsRegular() || !(idPattern.MatchString(name) || strings.HasPrefix(name, tmpPrefix)) {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, name)); err != nil {
+			return nil, fmt.Errorf("clear data dir: %w", err)
+		}
+	}
+	return &Store{
+		MaxBody:  DefaultMaxBody,
+		MaxFiles: DefaultMaxFiles,
+		MaxTotal: DefaultMaxTotal,
+		TTL:      DefaultTTL,
+		dir:      dir,
+		now:      now,
+		rooms:    map[string]*roomFiles{},
+	}, nil
+}
+
+// ValidRID reports whether rid has the shape of a room id.
+func ValidRID(rid string) bool { return idPattern.MatchString(rid) }
+
+func newID() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("random file id: %w", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+// List returns the live files of a room.
+func (s *Store) List(rid string) []Entry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := []Entry{}
+	rf := s.rooms[rid]
+	if rf == nil {
+		return out
+	}
+	now := s.now()
+	for _, e := range rf.files {
+		if now.Before(e.Expires) {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func (s *Store) emit(rid, typ, data string) {
+	if s.OnEvent != nil {
+		s.OnEvent(rid, typ, data)
+	}
+}
+
+// Sweep deletes expired blobs from disk and memory.
+func (s *Store) Sweep() {
+	type gone struct{ rid, id string }
+	var expired []gone
+	now := s.now()
+	s.mu.Lock()
+	for rid, rf := range s.rooms {
+		for id, e := range rf.files {
+			if !now.Before(e.Expires) {
+				delete(rf.files, id)
+				rf.total -= e.Size
+				expired = append(expired, gone{rid, id})
+			}
+		}
+		if len(rf.files) == 0 && rf.pending == 0 {
+			delete(s.rooms, rid)
+		}
+	}
+	s.mu.Unlock()
+	for _, g := range expired {
+		os.Remove(filepath.Join(s.dir, g.id))
+		s.emit(g.rid, "file-gone", g.id)
+	}
+}
+
+// Run sweeps every interval until ctx is done.
+func (s *Store) Run(ctx context.Context, interval time.Duration) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			s.Sweep()
+		}
+	}
+}
+
+// Handler serves the /api/rooms/{rid}/files routes.
+func (s *Store) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/rooms/{rid}/files", s.guard(false, s.upload))
+	mux.HandleFunc("GET /api/rooms/{rid}/files/{id}", s.guard(true, s.download))
+	mux.HandleFunc("DELETE /api/rooms/{rid}/files/{id}", s.guard(true, s.remove))
+	return mux
+}
+
+// guard checks the Origin and the path values before any handler runs, so
+// nothing reaches the file system with unvalidated input.
+func (s *Store) guard(needID bool, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if o := r.Header.Get("Origin"); o != "" {
+			u, err := url.Parse(o)
+			if err != nil || u.Host != r.Host {
+				http.Error(w, "forbidden origin", http.StatusForbidden)
+				return
+			}
+		}
+		if !idPattern.MatchString(r.PathValue("rid")) {
+			http.Error(w, "bad room id", http.StatusBadRequest)
+			return
+		}
+		if needID && !idPattern.MatchString(r.PathValue("id")) {
+			http.Error(w, "bad file id", http.StatusBadRequest)
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Store) reserve(rid string, size int64) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rf := s.rooms[rid]
+	if rf == nil {
+		rf = &roomFiles{files: map[string]Entry{}}
+		s.rooms[rid] = rf
+	}
+	if len(rf.files)+rf.pending >= s.MaxFiles || (size >= 0 && rf.total+size > s.MaxTotal) {
+		return http.StatusInsufficientStorage
+	}
+	rf.pending++
+	return 0
+}
+
+func (s *Store) release(rid string) {
+	if rf := s.rooms[rid]; rf != nil {
+		rf.pending--
+	}
+}
+
+func (s *Store) upload(w http.ResponseWriter, r *http.Request) {
+	rid := r.PathValue("rid")
+	meta := r.Header.Get("X-Meta")
+	if meta == "" || len(meta) > maxMeta || !metaPattern.MatchString(meta) {
+		http.Error(w, "bad X-Meta header", http.StatusBadRequest)
+		return
+	}
+	if r.ContentLength > s.MaxBody {
+		http.Error(w, "file too large", http.StatusRequestEntityTooLarge)
+		return
+	}
+	if st := s.reserve(rid, r.ContentLength); st != 0 {
+		http.Error(w, "room storage is full", st)
+		return
+	}
+
+	committed := false
+	defer func() {
+		if !committed {
+			s.mu.Lock()
+			s.release(rid)
+			s.mu.Unlock()
+		}
+	}()
+
+	id, err := newID()
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	tmp, err := os.CreateTemp(s.dir, tmpPrefix)
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	defer os.Remove(tmp.Name()) // no-op after a successful rename
+
+	body := http.MaxBytesReader(w, r.Body, s.MaxBody)
+	n, err := io.Copy(tmp, body)
+	cerr := tmp.Close()
+	var tooBig *http.MaxBytesError
+	switch {
+	case errors.As(err, &tooBig):
+		http.Error(w, "file too large", http.StatusRequestEntityTooLarge)
+		return
+	case err != nil:
+		http.Error(w, "upload failed", http.StatusBadRequest)
+		return
+	case cerr != nil:
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+
+	e := Entry{ID: id, Meta: meta, Size: n}
+	s.mu.Lock()
+	rf := s.rooms[rid]
+	if rf.total+n > s.MaxTotal {
+		s.release(rid)
+		s.mu.Unlock()
+		committed = true
+		http.Error(w, "room storage is full", http.StatusInsufficientStorage)
+		return
+	}
+	if err := os.Rename(tmp.Name(), filepath.Join(s.dir, id)); err != nil {
+		s.mu.Unlock()
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	e.Expires = s.now().Add(s.TTL)
+	rf.files[id] = e
+	rf.total += n
+	rf.pending--
+	committed = true
+	s.mu.Unlock()
+
+	b, err := json.Marshal(e)
+	if err != nil {
+		// Entry holds only plain fields
+		panic(err)
+	}
+	s.emit(rid, "file", string(b))
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	resp, _ := json.Marshal(struct {
+		ID      string    `json:"id"`
+		Expires time.Time `json:"expires"`
+	}{id, e.Expires})
+	w.Write(resp)
+}
+
+func (s *Store) lookup(rid, id string) (Entry, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rf := s.rooms[rid]
+	if rf == nil {
+		return Entry{}, false
+	}
+	e, ok := rf.files[id]
+	if !ok || !s.now().Before(e.Expires) {
+		return Entry{}, false
+	}
+	return e, true
+}
+
+func (s *Store) download(w http.ResponseWriter, r *http.Request) {
+	e, ok := s.lookup(r.PathValue("rid"), r.PathValue("id"))
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	f, err := os.Open(filepath.Join(s.dir, e.ID))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer f.Close()
+	h := w.Header()
+	h.Set("Content-Type", "application/octet-stream")
+	h.Set("Cache-Control", "no-store")
+	h.Set("Content-Length", fmt.Sprint(e.Size))
+	io.Copy(w, f)
+}
+
+func (s *Store) remove(w http.ResponseWriter, r *http.Request) {
+	rid, id := r.PathValue("rid"), r.PathValue("id")
+	s.mu.Lock()
+	rf := s.rooms[rid]
+	var e Entry
+	ok := false
+	if rf != nil {
+		e, ok = rf.files[id]
+		if ok {
+			delete(rf.files, id)
+			rf.total -= e.Size
+		}
+	}
+	s.mu.Unlock()
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	os.Remove(filepath.Join(s.dir, id))
+	s.emit(rid, "file-gone", id)
+	w.WriteHeader(http.StatusNoContent)
+}

@@ -65,6 +65,51 @@ export async function decrypt(key: CryptoKey, rid: string, data: string): Promis
   return dec.decode(await open(key, rid, data));
 }
 
+// Raw bytes: iv(12) || ciphertext, for file bodies. aad binds the purpose.
+export async function encryptBytes(
+  key: CryptoKey,
+  aad: string,
+  plain: Uint8Array<ArrayBuffer>,
+): Promise<Uint8Array<ArrayBuffer>> {
+  const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(
+    await subtle.encrypt({ name: "AES-GCM", iv, additionalData: enc.encode(aad) }, key, plain),
+  );
+  return concat(iv, ct);
+}
+
+export async function decryptBytes(
+  key: CryptoKey,
+  aad: string,
+  data: Uint8Array<ArrayBuffer>,
+): Promise<Uint8Array<ArrayBuffer>> {
+  if (data.length < 12 + 16) throw new Error("ciphertext too short");
+  const iv = data.slice(0, 12);
+  const ct = data.slice(12);
+  return new Uint8Array(await subtle.decrypt({ name: "AES-GCM", iv, additionalData: enc.encode(aad) }, key, ct));
+}
+
+export interface FileMeta {
+  name: string;
+  type: string;
+  size: number;
+}
+
+export const fileAad = (rid: string): string => `${rid}:file`;
+export const metaAad = (rid: string): string => `${rid}:meta`;
+
+export function encryptMeta(key: CryptoKey, rid: string, meta: FileMeta): Promise<string> {
+  return seal(key, metaAad(rid), enc.encode(JSON.stringify(meta)));
+}
+
+export async function decryptMeta(key: CryptoKey, rid: string, data: string): Promise<FileMeta> {
+  const m = JSON.parse(dec.decode(await open(key, metaAad(rid), data))) as Partial<FileMeta>;
+  if (typeof m.name !== "string" || typeof m.type !== "string" || typeof m.size !== "number") {
+    throw new Error("bad file metadata");
+  }
+  return { name: m.name, type: m.type, size: m.size };
+}
+
 export interface Request {
   priv: CryptoKey;
   pub: string; // raw P-256 public key, base64url

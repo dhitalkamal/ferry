@@ -56,6 +56,31 @@ export function encrypt(key, rid, text) {
 export async function decrypt(key, rid, data) {
     return dec.decode(await open(key, rid, data));
 }
+// Raw bytes: iv(12) || ciphertext, for file bodies. aad binds the purpose.
+export async function encryptBytes(key, aad, plain) {
+    const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
+    const ct = new Uint8Array(await subtle.encrypt({ name: "AES-GCM", iv, additionalData: enc.encode(aad) }, key, plain));
+    return concat(iv, ct);
+}
+export async function decryptBytes(key, aad, data) {
+    if (data.length < 12 + 16)
+        throw new Error("ciphertext too short");
+    const iv = data.slice(0, 12);
+    const ct = data.slice(12);
+    return new Uint8Array(await subtle.decrypt({ name: "AES-GCM", iv, additionalData: enc.encode(aad) }, key, ct));
+}
+export const fileAad = (rid) => `${rid}:file`;
+export const metaAad = (rid) => `${rid}:meta`;
+export function encryptMeta(key, rid, meta) {
+    return seal(key, metaAad(rid), enc.encode(JSON.stringify(meta)));
+}
+export async function decryptMeta(key, rid, data) {
+    const m = JSON.parse(dec.decode(await open(key, metaAad(rid), data)));
+    if (typeof m.name !== "string" || typeof m.type !== "string" || typeof m.size !== "number") {
+        throw new Error("bad file metadata");
+    }
+    return { name: m.name, type: m.type, size: m.size };
+}
 export async function makeRequest() {
     const pair = await subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
     const pub = b64uEncode(new Uint8Array(await subtle.exportKey("raw", pair.publicKey)));
