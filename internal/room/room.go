@@ -9,11 +9,11 @@ import (
 )
 
 // ClientIP returns the caller's address. With trustProxy it uses the last
-// X-Forwarded-For entry, the one our own proxy appended; earlier entries are
-// client-controlled.
+// X-Forwarded-For entry over all header lines, the one our own proxy
+// appended; earlier entries are client-controlled.
 func ClientIP(r *http.Request, trustProxy bool) netip.Addr {
 	if trustProxy {
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		if xff := strings.Join(r.Header.Values("X-Forwarded-For"), ","); xff != "" {
 			parts := strings.Split(xff, ",")
 			last := strings.TrimSpace(parts[len(parts)-1])
 			if ip, err := netip.ParseAddr(last); err == nil {

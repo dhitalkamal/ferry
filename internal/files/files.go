@@ -24,9 +24,14 @@ const (
 	DefaultMaxBody  = 25 << 20
 	DefaultMaxFiles = 20
 	DefaultMaxTotal = 100 << 20
-	DefaultTTL      = 24 * time.Hour
-	maxMeta         = 2048
-	tmpPrefix       = ".tmp-"
+	// DefaultMaxStorage and DefaultMaxRooms bound the whole store.
+	DefaultMaxStorage = 2 << 30
+	DefaultMaxRooms   = 1000
+	DefaultTTL        = 24 * time.Hour
+	maxMeta           = 2048
+	tmpPrefix         = ".tmp-"
+	// transferWait is the per-request body deadline for uploads and downloads.
+	transferWait = 10 * time.Minute
 )
 
 var (
@@ -44,9 +49,9 @@ type Entry struct {
 }
 
 type roomFiles struct {
-	files   map[string]Entry
-	total   int64
-	pending int // uploads in flight, counted against the file limit
+	files        map[string]Entry
+	pending      int   // uploads in flight, counted against the file limit
+	pendingBytes int64 // Content-Length of those uploads
 }
 
 // Store keeps blobs in one directory and their index in memory.
@@ -55,6 +60,15 @@ type Store struct {
 	MaxFiles int
 	MaxTotal int64
 	TTL      time.Duration
+
+	// MaxStorage caps live bytes across all rooms, MaxRooms the number of
+	// rooms holding files. Both count uploads in flight.
+	MaxStorage int64
+	MaxRooms   int
+
+	// Live reports whether a room exists and has a connected client. Uploads
+	// to any other room are refused, so a nil Live refuses all uploads.
+	Live func(rid string) bool
 
 	// OnEvent is called after a change, with typ "file" (data is the Entry
 	// as JSON) or "file-gone" (data is the id). Set it before serving.
@@ -88,13 +102,15 @@ func New(dir string, now func() time.Time) (*Store, error) {
 		}
 	}
 	return &Store{
-		MaxBody:  DefaultMaxBody,
-		MaxFiles: DefaultMaxFiles,
-		MaxTotal: DefaultMaxTotal,
-		TTL:      DefaultTTL,
-		dir:      dir,
-		now:      now,
-		rooms:    map[string]*roomFiles{},
+		MaxBody:    DefaultMaxBody,
+		MaxFiles:   DefaultMaxFiles,
+		MaxTotal:   DefaultMaxTotal,
+		TTL:        DefaultTTL,
+		MaxStorage: DefaultMaxStorage,
+		MaxRooms:   DefaultMaxRooms,
+		dir:        dir,
+		now:        now,
+		rooms:      map[string]*roomFiles{},
 	}, nil
 }
 
@@ -133,27 +149,34 @@ func (s *Store) emit(rid, typ, data string) {
 	}
 }
 
-// Sweep deletes expired blobs from disk and memory.
+// removeBlob deletes a blob file. A file that is already gone counts as
+// removed; any other error means the blob may still be on disk.
+func (s *Store) removeBlob(id string) bool {
+	err := os.Remove(filepath.Join(s.dir, id))
+	return err == nil || errors.Is(err, os.ErrNotExist)
+}
+
+// Sweep deletes expired blobs from disk and memory. An entry whose blob
+// cannot be removed stays in the index, so the next sweep tries again.
 func (s *Store) Sweep() {
 	type gone struct{ rid, id string }
-	var expired []gone
+	var removed []gone
 	now := s.now()
 	s.mu.Lock()
 	for rid, rf := range s.rooms {
 		for id, e := range rf.files {
-			if !now.Before(e.Expires) {
-				delete(rf.files, id)
-				rf.total -= e.Size
-				expired = append(expired, gone{rid, id})
+			if now.Before(e.Expires) || !s.removeBlob(id) {
+				continue
 			}
+			delete(rf.files, id)
+			removed = append(removed, gone{rid, id})
 		}
 		if len(rf.files) == 0 && rf.pending == 0 {
 			delete(s.rooms, rid)
 		}
 	}
 	s.mu.Unlock()
-	for _, g := range expired {
-		os.Remove(filepath.Join(s.dir, g.id))
+	for _, g := range removed {
 		s.emit(g.rid, "file-gone", g.id)
 	}
 }
@@ -204,40 +227,81 @@ func (s *Store) guard(needID bool, next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// reserve claims one file slot and size bytes for rid. Expired files do not
+// count, whether or not a sweep has removed them yet.
 func (s *Store) reserve(rid string, size int64) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	now := s.now()
+	var used, roomUsed int64
+	otherRooms, live, pending := 0, 0, 0
+	for id, rf := range s.rooms {
+		roomLive := 0
+		var roomBytes int64
+		for _, e := range rf.files {
+			if now.Before(e.Expires) {
+				roomLive++
+				roomBytes += e.Size
+			}
+		}
+		roomBytes += rf.pendingBytes
+		used += roomBytes
+		if id == rid {
+			live, pending, roomUsed = roomLive, rf.pending, roomBytes
+		} else if roomLive > 0 || rf.pending > 0 {
+			otherRooms++
+		}
+	}
+	if live+pending >= s.MaxFiles || roomUsed+size > s.MaxTotal ||
+		used+size > s.MaxStorage || otherRooms+1 > s.MaxRooms {
+		return http.StatusInsufficientStorage
+	}
 	rf := s.rooms[rid]
 	if rf == nil {
 		rf = &roomFiles{files: map[string]Entry{}}
 		s.rooms[rid] = rf
 	}
-	if len(rf.files)+rf.pending >= s.MaxFiles || (size >= 0 && rf.total+size > s.MaxTotal) {
-		return http.StatusInsufficientStorage
-	}
 	rf.pending++
+	rf.pendingBytes += size
 	return 0
 }
 
-func (s *Store) release(rid string) {
+// release gives back a reservation; call with s.mu held.
+func (s *Store) release(rid string, size int64) {
 	if rf := s.rooms[rid]; rf != nil {
 		rf.pending--
+		rf.pendingBytes -= size
 	}
+}
+
+// extendDeadline sets a transferWait deadline with set. Writers with no
+// deadline support (test recorders) are left alone.
+func extendDeadline(set func(time.Time) error) {
+	_ = set(time.Now().Add(transferWait))
 }
 
 func (s *Store) upload(w http.ResponseWriter, r *http.Request) {
 	rid := r.PathValue("rid")
+	if s.Live == nil || !s.Live(rid) {
+		http.Error(w, "no such room", http.StatusNotFound)
+		return
+	}
 	meta := r.Header.Get("X-Meta")
 	if meta == "" || len(meta) > maxMeta || !metaPattern.MatchString(meta) {
 		http.Error(w, "bad X-Meta header", http.StatusBadRequest)
+		return
+	}
+	if r.ContentLength < 0 {
+		http.Error(w, "Content-Length required", http.StatusLengthRequired)
 		return
 	}
 	if r.ContentLength > s.MaxBody {
 		http.Error(w, "file too large", http.StatusRequestEntityTooLarge)
 		return
 	}
-	if st := s.reserve(rid, r.ContentLength); st != 0 {
-		http.Error(w, "room storage is full", st)
+	size := r.ContentLength
+	if st := s.reserve(rid, size); st != 0 {
+		http.Error(w, "storage is full", st)
 		return
 	}
 
@@ -245,10 +309,14 @@ func (s *Store) upload(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		if !committed {
 			s.mu.Lock()
-			s.release(rid)
+			s.release(rid, size)
 			s.mu.Unlock()
 		}
 	}()
+
+	// a bounded time for the body, instead of a server-wide read timeout that
+	// would also kill WebSockets
+	extendDeadline(http.NewResponseController(w).SetReadDeadline)
 
 	id, err := newID()
 	if err != nil {
@@ -281,13 +349,6 @@ func (s *Store) upload(w http.ResponseWriter, r *http.Request) {
 	e := Entry{ID: id, Meta: meta, Size: n}
 	s.mu.Lock()
 	rf := s.rooms[rid]
-	if rf.total+n > s.MaxTotal {
-		s.release(rid)
-		s.mu.Unlock()
-		committed = true
-		http.Error(w, "room storage is full", http.StatusInsufficientStorage)
-		return
-	}
 	if err := os.Rename(tmp.Name(), filepath.Join(s.dir, id)); err != nil {
 		s.mu.Unlock()
 		http.Error(w, "internal error", http.StatusInternalServerError)
@@ -295,8 +356,7 @@ func (s *Store) upload(w http.ResponseWriter, r *http.Request) {
 	}
 	e.Expires = s.now().Add(s.TTL)
 	rf.files[id] = e
-	rf.total += n
-	rf.pending--
+	s.release(rid, size)
 	committed = true
 	s.mu.Unlock()
 
@@ -341,8 +401,10 @@ func (s *Store) download(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer f.Close()
+	extendDeadline(http.NewResponseController(w).SetWriteDeadline)
 	h := w.Header()
 	h.Set("Content-Type", "application/octet-stream")
+	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Cache-Control", "no-store")
 	h.Set("Content-Length", fmt.Sprint(e.Size))
 	io.Copy(w, f)
@@ -351,22 +413,24 @@ func (s *Store) download(w http.ResponseWriter, r *http.Request) {
 func (s *Store) remove(w http.ResponseWriter, r *http.Request) {
 	rid, id := r.PathValue("rid"), r.PathValue("id")
 	s.mu.Lock()
-	rf := s.rooms[rid]
-	var e Entry
+	var rf *roomFiles
 	ok := false
-	if rf != nil {
-		e, ok = rf.files[id]
-		if ok {
-			delete(rf.files, id)
-			rf.total -= e.Size
-		}
+	if rf = s.rooms[rid]; rf != nil {
+		_, ok = rf.files[id]
 	}
-	s.mu.Unlock()
 	if !ok {
+		s.mu.Unlock()
 		http.NotFound(w, r)
 		return
 	}
-	os.Remove(filepath.Join(s.dir, id))
+	if !s.removeBlob(id) {
+		// keep the entry so a retry or the next sweep can finish the job
+		s.mu.Unlock()
+		http.Error(w, "could not delete the file, try again", http.StatusInternalServerError)
+		return
+	}
+	delete(rf.files, id)
+	s.mu.Unlock()
 	s.emit(rid, "file-gone", id)
 	w.WriteHeader(http.StatusNoContent)
 }

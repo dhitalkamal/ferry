@@ -2,6 +2,7 @@ package pair
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -29,7 +30,7 @@ func mustCreate(t *testing.T, s *Store, rid string) string {
 func TestCodeFormat(t *testing.T) {
 	s, _ := newStore()
 	for i := 0; i < 200; i++ {
-		code := mustCreate(t, s, "rid"+string(rune('a'+i%5)))
+		code := mustCreate(t, s, fmt.Sprintf("rid%d", i))
 		if len(code) != CodeLen {
 			t.Fatalf("code %q has length %d", code, len(code))
 		}
@@ -102,7 +103,8 @@ func TestMaxPerRoomDropsOldest(t *testing.T) {
 	var codes []string
 	for i := 0; i < MaxPerRoom+1; i++ {
 		codes = append(codes, mustCreate(t, s, "r1"))
-		c.advance(time.Second)
+		// spread out so the per-minute create limit does not apply here
+		c.advance(15 * time.Second)
 	}
 	if _, err := s.Lookup("ip", codes[0]); !errors.Is(err, ErrNotFound) {
 		t.Errorf("oldest code still valid: %v", err)
@@ -155,5 +157,22 @@ func TestCheckDoesNotConsumeButCountsMisses(t *testing.T) {
 	}
 	if err := s.Check("b", "BADBADBA"); !errors.Is(err, ErrRateLimited) {
 		t.Errorf("Check err = %v, want ErrRateLimited", err)
+	}
+}
+
+func TestCreateRateLimitPerRoom(t *testing.T) {
+	s, c := newStore()
+	for i := 0; i < MaxCreatesPerMinute; i++ {
+		mustCreate(t, s, "r1")
+	}
+	if _, err := s.Create("r1"); !errors.Is(err, ErrCreateLimit) {
+		t.Fatalf("6th create err = %v, want ErrCreateLimit", err)
+	}
+	if _, err := s.Create("r2"); err != nil {
+		t.Errorf("other room err = %v, want nil", err)
+	}
+	c.advance(time.Minute)
+	if _, err := s.Create("r1"); err != nil {
+		t.Errorf("create after a minute err = %v, want nil", err)
 	}
 }

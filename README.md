@@ -31,6 +31,45 @@ The page uses WebCrypto, which browsers only allow on `localhost` or HTTPS. For 
 | `-addr` | `:8080` | Address to listen on. |
 | `-trust-proxy` | `false` | Take the client IP from the last `X-Forwarded-For` entry. Turn on only behind your own reverse proxy. |
 | `-data-dir` | empty (a new temp folder, removed on exit) | Folder for uploaded ciphertext. Old blobs in it are deleted at start. |
+| `-max-storage` | `2G` | Cap on all stored uploads together. Accepts a size like `512M` or `2G`. Uploads over the cap get 507. At most 1000 rooms may hold files. |
+
+## Hosting
+
+Run the binary on a local port and put Caddy in front for HTTPS. Caddyfile:
+
+```
+clip.example.com {
+	reverse_proxy 127.0.0.1:8080
+}
+```
+
+Start wifi-clip with `-trust-proxy` so rooms follow the visitor's address, not the proxy's. Bind it to the loopback address so nobody can reach it without the proxy and spoof `X-Forwarded-For`:
+
+```sh
+./bin/wifi-clip -addr 127.0.0.1:8080 -trust-proxy -max-storage 2G
+```
+
+systemd unit, `/etc/systemd/system/wifi-clip.service`:
+
+```
+[Unit]
+Description=wifi-clip
+After=network.target
+
+[Service]
+ExecStart=/usr/local/bin/wifi-clip -addr 127.0.0.1:8080 -trust-proxy
+Restart=on-failure
+DynamicUser=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Publish only an A record (IPv4) for the domain. A phone on IPv6 and a laptop on IPv4 behind the same router reach the server with different addresses, so they would land in different network rooms. Without an AAAA record, every device connects over IPv4.
+
+Server limits for public use: uploads only go to rooms with a connected device, uploads need a `Content-Length`, 20 WebSockets per network, 5 pairing codes per room per minute. Stop the service with SIGTERM: clients get a close frame and the temp folder is removed.
 
 ## Make targets
 

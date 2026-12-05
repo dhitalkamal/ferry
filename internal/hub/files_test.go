@@ -23,6 +23,7 @@ func newFilesEnv(t *testing.T) (*env, *httptest.Server) {
 	}
 	h := New()
 	h.Files = st
+	st.Live = h.HasClients
 	st.OnEvent = h.Broadcast
 	mux := http.NewServeMux()
 	mux.Handle("/", h.Handler(func(r *http.Request) string {

@@ -21,11 +21,16 @@ const (
 
 	maxFailures = 10
 	failWindow  = time.Minute
+
+	// MaxCreatesPerMinute caps how many codes one room may make per minute.
+	MaxCreatesPerMinute = 5
+	createWindow        = time.Minute
 )
 
 var (
 	ErrNotFound    = errors.New("code not found or expired")
 	ErrRateLimited = errors.New("too many failed lookups")
+	ErrCreateLimit = errors.New("too many codes created")
 )
 
 type entry struct {
@@ -46,11 +51,12 @@ type Store struct {
 	mu    sync.Mutex
 	codes map[string]entry
 	fails map[string]*failures
+	made  map[string][]time.Time // rid -> creation times in the last minute
 }
 
 // New returns a store that reads time from now.
 func New(now func() time.Time) *Store {
-	return &Store{now: now, codes: map[string]entry{}, fails: map[string]*failures{}}
+	return &Store{now: now, codes: map[string]entry{}, fails: map[string]*failures{}, made: map[string][]time.Time{}}
 }
 
 func randomCode() (string, error) {
@@ -79,13 +85,17 @@ func Normalize(s string) string {
 }
 
 // Create returns a new code for rid. The oldest code of a room is dropped when
-// the room already holds MaxPerRoom.
+// the room already holds MaxPerRoom. A room may make MaxCreatesPerMinute codes
+// per minute; past that Create returns ErrCreateLimit.
 func (s *Store) Create(rid string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
 	s.sweepLocked(now)
 
+	if len(s.made[rid]) >= MaxCreatesPerMinute {
+		return "", ErrCreateLimit
+	}
 	var code string
 	for {
 		c, err := randomCode()
@@ -114,6 +124,7 @@ func (s *Store) Create(rid string) (string, error) {
 		delete(s.codes, oldest)
 	}
 	s.codes[code] = entry{rid: rid, expires: now.Add(TTL), created: now}
+	s.made[rid] = append(s.made[rid], now)
 	return code, nil
 }
 
@@ -128,6 +139,11 @@ func (s *Store) Lookup(client, code string) (string, error) {
 func (s *Store) Check(client, code string) error {
 	_, err := s.lookup(client, code, false)
 	return err
+}
+
+// Peek is Check that also returns the room id. It does not consume the code.
+func (s *Store) Peek(client, code string) (string, error) {
+	return s.lookup(client, code, false)
 }
 
 func (s *Store) lookup(client, code string, consume bool) (string, error) {
@@ -167,6 +183,19 @@ func (s *Store) sweepLocked(now time.Time) {
 	for c, e := range s.codes {
 		if !now.Before(e.expires) {
 			delete(s.codes, c)
+		}
+	}
+	for rid, times := range s.made {
+		kept := times[:0]
+		for _, t := range times {
+			if now.Sub(t) < createWindow {
+				kept = append(kept, t)
+			}
+		}
+		if len(kept) == 0 {
+			delete(s.made, rid)
+		} else {
+			s.made[rid] = kept
 		}
 	}
 	for k, f := range s.fails {

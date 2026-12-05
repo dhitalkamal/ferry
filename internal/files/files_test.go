@@ -47,6 +47,8 @@ type env struct {
 	clock  *clock
 	mu     sync.Mutex
 	events []event
+	// offline holds rids with no connected client
+	offline map[string]bool
 }
 
 func newEnv(t *testing.T) *env {
@@ -57,7 +59,12 @@ func newEnv(t *testing.T) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := &env{t: t, store: st, dir: dir, clock: clk}
+	e := &env{t: t, store: st, dir: dir, clock: clk, offline: map[string]bool{}}
+	st.Live = func(rid string) bool {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		return !e.offline[rid]
+	}
 	st.OnEvent = func(rid, typ, data string) {
 		e.mu.Lock()
 		defer e.mu.Unlock()
@@ -182,12 +189,6 @@ func TestBodyOverLimitIs413(t *testing.T) {
 	if resp := e.upload(ridA, make([]byte, 11)); resp.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Errorf("known length: status = %d, want 413", resp.StatusCode)
 	}
-	// unknown length: the limit must still hold while reading
-	body := io.NopCloser(strings.NewReader(strings.Repeat("x", 50)))
-	resp := e.do("POST", "/api/rooms/"+ridA+"/files", body, map[string]string{"X-Meta": meta})
-	if resp.StatusCode != http.StatusRequestEntityTooLarge {
-		t.Errorf("chunked: status = %d, want 413", resp.StatusCode)
-	}
 	if names := e.onDisk(); len(names) != 0 {
 		t.Errorf("data dir = %v, want empty after rejected uploads", names)
 	}
@@ -218,12 +219,6 @@ func TestRoomSizeLimitIs507(t *testing.T) {
 	e.mustUpload(ridA, make([]byte, 10))
 	if resp := e.upload(ridA, make([]byte, 1)); resp.StatusCode != http.StatusInsufficientStorage {
 		t.Errorf("known length: status = %d, want 507", resp.StatusCode)
-	}
-	// unknown length is only checked after the body is read
-	body := io.NopCloser(strings.NewReader("x"))
-	resp := e.do("POST", "/api/rooms/"+ridA+"/files", body, map[string]string{"X-Meta": meta})
-	if resp.StatusCode != http.StatusInsufficientStorage {
-		t.Errorf("chunked: status = %d, want 507", resp.StatusCode)
 	}
 	if names := e.onDisk(); len(names) != 2 {
 		t.Errorf("data dir = %v, want 2 blobs and no leftovers", names)
@@ -430,5 +425,191 @@ func TestListHidesExpired(t *testing.T) {
 	list := e.store.List(ridA)
 	if len(list) != 1 || list[0].Size != 3 {
 		t.Errorf("list = %+v, want only the newer file", list)
+	}
+}
+
+func (e *env) setOffline(rid string, off bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.offline[rid] = off
+}
+
+func TestUploadToRoomWithoutLiveClientIs404(t *testing.T) {
+	e := newEnv(t)
+	id := e.mustUpload(ridA, []byte("kept"))
+	e.setOffline(ridA, true)
+	if resp := e.upload(ridA, []byte("x")); resp.StatusCode != http.StatusNotFound {
+		t.Errorf("upload status = %d, want 404", resp.StatusCode)
+	}
+	if resp := e.get(ridA, id); resp.StatusCode != http.StatusOK {
+		t.Errorf("download of existing file status = %d, want 200", resp.StatusCode)
+	}
+	resp := e.do("DELETE", "/api/rooms/"+ridA+"/files/"+id, nil, nil)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Errorf("delete status = %d, want 204", resp.StatusCode)
+	}
+	// no hook wired at all: fail closed
+	e.store.Live = nil
+	if resp := e.upload(ridB, []byte("x")); resp.StatusCode != http.StatusNotFound {
+		t.Errorf("nil Live: status = %d, want 404", resp.StatusCode)
+	}
+}
+
+func TestMissingContentLengthIs411(t *testing.T) {
+	e := newEnv(t)
+	body := io.NopCloser(strings.NewReader("x"))
+	resp := e.do("POST", "/api/rooms/"+ridA+"/files", body, map[string]string{"X-Meta": meta})
+	if resp.StatusCode != http.StatusLengthRequired {
+		t.Errorf("status = %d, want 411", resp.StatusCode)
+	}
+	if names := e.onDisk(); len(names) != 0 {
+		t.Errorf("data dir = %v, want empty", names)
+	}
+}
+
+func (e *env) pendingState() (int, int64) {
+	e.store.mu.Lock()
+	defer e.store.mu.Unlock()
+	var n int
+	var b int64
+	for _, rf := range e.store.rooms {
+		n += rf.pending
+		b += rf.pendingBytes
+	}
+	return n, b
+}
+
+func TestGlobalByteCapIs507AndReleases(t *testing.T) {
+	e := newEnv(t)
+	e.store.MaxStorage = 25
+	e.mustUpload(ridA, make([]byte, 10))
+	e.mustUpload(ridB, make([]byte, 10))
+	if resp := e.upload(ridA, make([]byte, 6)); resp.StatusCode != http.StatusInsufficientStorage {
+		t.Errorf("status = %d, want 507", resp.StatusCode)
+	}
+	if n, b := e.pendingState(); n != 0 || b != 0 {
+		t.Errorf("pending = %d slots, %d bytes after a refused upload, want 0", n, b)
+	}
+	e.mustUpload(ridA, make([]byte, 5))
+	if n, b := e.pendingState(); n != 0 || b != 0 {
+		t.Errorf("pending = %d slots, %d bytes after commit, want 0", n, b)
+	}
+}
+
+func TestInFlightUploadHoldsItsBytes(t *testing.T) {
+	e := newEnv(t)
+	e.store.MaxStorage = 10
+	pr, pw := io.Pipe()
+	req, err := http.NewRequest("POST", e.srv.URL+"/api/rooms/"+ridA+"/files", pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.ContentLength = 8
+	req.Header.Set("X-Meta", meta)
+	done := make(chan *http.Response, 1)
+	go func() {
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Error(err)
+			done <- nil
+			return
+		}
+		done <- resp
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if n, _ := e.pendingState(); n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("upload never reserved its slot")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if resp := e.upload(ridB, make([]byte, 5)); resp.StatusCode != http.StatusInsufficientStorage {
+		t.Errorf("status = %d, want 507 while 8 bytes are reserved", resp.StatusCode)
+	}
+	pw.Write(make([]byte, 8))
+	pw.Close()
+	if resp := <-done; resp != nil {
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusCreated {
+			t.Errorf("held upload status = %d, want 201", resp.StatusCode)
+		}
+	}
+}
+
+func TestRoomsWithFilesCapIs507(t *testing.T) {
+	e := newEnv(t)
+	e.store.MaxRooms = 1
+	e.mustUpload(ridA, []byte("x"))
+	if resp := e.upload(ridB, []byte("x")); resp.StatusCode != http.StatusInsufficientStorage {
+		t.Errorf("status = %d, want 507", resp.StatusCode)
+	}
+	e.mustUpload(ridA, []byte("y"))
+}
+
+func TestExpiredFilesFreeQuotaBeforeSweep(t *testing.T) {
+	e := newEnv(t)
+	e.store.MaxStorage = 10
+	e.store.MaxRooms = 1
+	e.store.MaxFiles = 1
+	e.mustUpload(ridA, make([]byte, 10))
+	if resp := e.upload(ridB, make([]byte, 10)); resp.StatusCode != http.StatusInsufficientStorage {
+		t.Fatalf("before expiry: status = %d, want 507", resp.StatusCode)
+	}
+	e.clock.advance(25 * time.Hour)
+	// no Sweep call: the old blob is still on disk
+	e.mustUpload(ridB, make([]byte, 10))
+}
+
+func TestFailedRemoveKeepsEntryForRetry(t *testing.T) {
+	e := newEnv(t)
+	id := e.mustUpload(ridA, []byte("x"))
+	blob := filepath.Join(e.dir, id)
+	// a non-empty directory in place of the blob makes os.Remove fail with
+	// an error other than NotExist
+	if err := os.Remove(blob); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(blob, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(blob, "keep"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resp := e.do("DELETE", "/api/rooms/"+ridA+"/files/"+id, nil, nil)
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Errorf("delete status = %d, want 500", resp.StatusCode)
+	}
+	if len(e.store.List(ridA)) != 1 {
+		t.Error("entry dropped although the blob is still on disk")
+	}
+	e.clock.advance(25 * time.Hour)
+	e.store.Sweep()
+	e.store.mu.Lock()
+	_, kept := e.store.rooms[ridA].files[id]
+	e.store.mu.Unlock()
+	if !kept {
+		t.Error("sweep dropped an entry whose blob could not be removed")
+	}
+	if err := os.RemoveAll(blob); err != nil {
+		t.Fatal(err)
+	}
+	e.store.Sweep()
+	e.store.mu.Lock()
+	_, rest := e.store.rooms[ridA]
+	e.store.mu.Unlock()
+	if rest {
+		t.Error("entry still indexed after the blob is gone")
+	}
+}
+
+func TestDownloadHasNosniff(t *testing.T) {
+	e := newEnv(t)
+	id := e.mustUpload(ridA, []byte("x"))
+	resp := e.get(ridA, id)
+	if got := resp.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Errorf("X-Content-Type-Options = %q, want nosniff", got)
 	}
 }

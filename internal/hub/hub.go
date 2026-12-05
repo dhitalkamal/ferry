@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -41,6 +42,7 @@ type client struct {
 	id     string
 	send   chan []byte
 	cancel context.CancelFunc
+	conn   *websocket.Conn
 }
 
 type room struct {
@@ -60,9 +62,19 @@ type Hub struct {
 	// Files, when set, supplies the file list sent to each joining client.
 	Files *files.Store
 
-	mu      sync.Mutex
-	rooms   map[string]*room  // rid -> room
-	ipRooms map[string]string // ipKey -> rid
+	// MaxConnsPerKey caps open sockets per network key.
+	MaxConnsPerKey int
+
+	// afterAccept runs between the upgrade and the code consumption; tests
+	// use it to simulate a race.
+	afterAccept func()
+
+	mu       sync.Mutex
+	rooms    map[string]*room  // rid -> room
+	ipRooms  map[string]string // ipKey -> rid
+	keyConns map[string]int    // ipKey -> open or upgrading sockets
+	conns    map[*client]struct{}
+	closed   bool
 }
 
 // New returns an empty hub.
@@ -72,7 +84,85 @@ func New() *Hub {
 		Pairs:        pair.New(time.Now),
 		rooms:        map[string]*room{},
 		ipRooms:      map[string]string{},
+
+		MaxConnsPerKey: DefaultMaxConnsPerKey,
+		keyConns:       map[string]int{},
+		conns:          map[*client]struct{}{},
 	}
+}
+
+// DefaultMaxConnsPerKey is how many sockets one network key may hold open.
+const DefaultMaxConnsPerKey = 20
+
+// HasClients reports whether room rid exists and has a connected client.
+func (h *Hub) HasClients(rid string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	rm := h.rooms[rid]
+	return rm != nil && len(rm.clients) > 0
+}
+
+// Close sends every client a going-away close frame and refuses new
+// connections. It returns when the close handshakes are done or have timed out.
+func (h *Hub) Close() {
+	h.mu.Lock()
+	h.closed = true
+	conns := make([]*websocket.Conn, 0, len(h.conns))
+	for c := range h.conns {
+		conns = append(conns, c.conn)
+	}
+	h.mu.Unlock()
+	var wg sync.WaitGroup
+	for _, c := range conns {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c.Close(websocket.StatusGoingAway, "server shutting down")
+		}()
+	}
+	wg.Wait()
+}
+
+// acquire counts one socket against key; false means refuse (limit or closed).
+func (h *Hub) acquire(key string) (ok bool, status int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return false, http.StatusServiceUnavailable
+	}
+	if h.keyConns[key] >= h.MaxConnsPerKey {
+		return false, http.StatusTooManyRequests
+	}
+	h.keyConns[key]++
+	return true, 0
+}
+
+func (h *Hub) releaseKey(key string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.keyConns[key] <= 1 {
+		delete(h.keyConns, key)
+		return
+	}
+	h.keyConns[key]--
+}
+
+// track registers a live connection for Close. It reports false when the hub
+// is already closed.
+func (h *Hub) track(c *client) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return false
+	}
+	h.conns[c] = struct{}{}
+	return true
+}
+
+func (h *Hub) untrack(c *client) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	delete(h.conns, c)
 }
 
 var ridPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{22}$`)
@@ -267,10 +357,26 @@ func (h *Hub) Handler(keyOf func(*http.Request) string) http.Handler {
 			http.Error(w, http.StatusText(status), status)
 			return
 		}
+		if ok, st := h.acquire(netKey); !ok {
+			http.Error(w, http.StatusText(st), st)
+			return
+		}
+		defer h.releaseKey(netKey)
 		// the default origin check stays on: same-origin only
 		conn, err := websocket.Accept(w, r, nil)
 		if err != nil {
 			return
+		}
+		if h.afterAccept != nil {
+			h.afterAccept()
+		}
+		// consume only now: a failed upgrade must not burn the code
+		if codes := r.URL.Query()["code"]; len(codes) == 1 {
+			got, err := h.Pairs.Lookup(netKey, codes[0])
+			if err != nil || got != rid {
+				conn.Close(websocket.StatusPolicyViolation, "code already used")
+				return
+			}
 		}
 		h.serve(r.Context(), conn, rid, netKey)
 	})
@@ -293,6 +399,12 @@ func (h *Hub) resolve(r *http.Request, netKey string) (string, int) {
 	if len(codes) == 1 && !isUpgrade(r) {
 		// lets the page learn why a code was refused: browsers hide the
 		// status of a failed WebSocket handshake. Does not consume the code.
+		// Without the Origin check, any site could probe codes for a visitor.
+		if o := r.Header.Get("Origin"); o != "" {
+			if u, err := url.Parse(o); err != nil || u.Host != r.Host {
+				return "", http.StatusForbidden
+			}
+		}
 		switch err := h.Pairs.Check(netKey, codes[0]); {
 		case errors.Is(err, pair.ErrRateLimited):
 			return "", http.StatusTooManyRequests
@@ -302,7 +414,8 @@ func (h *Hub) resolve(r *http.Request, netKey string) (string, int) {
 		return "", http.StatusNoContent
 	}
 	if len(codes) == 1 {
-		rid, err := h.Pairs.Lookup(netKey, codes[0])
+		// the code is consumed after the upgrade, see Handler
+		rid, err := h.Pairs.Peek(netKey, codes[0])
 		switch {
 		case errors.Is(err, pair.ErrRateLimited):
 			return "", http.StatusTooManyRequests
@@ -328,7 +441,12 @@ func (h *Hub) serve(parent context.Context, conn *websocket.Conn, rid, netKey st
 	conn.SetReadLimit(readLimit)
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
-	c := &client{id: id, send: make(chan []byte, sendBuffer), cancel: cancel}
+	c := &client{id: id, send: make(chan []byte, sendBuffer), cancel: cancel, conn: conn}
+	if !h.track(c) {
+		conn.Close(websocket.StatusGoingAway, "server shutting down")
+		return
+	}
+	defer h.untrack(c)
 
 	var wg sync.WaitGroup
 	wg.Add(2)

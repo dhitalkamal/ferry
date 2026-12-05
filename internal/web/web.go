@@ -9,8 +9,28 @@ import (
 	assets "wifi-clip/web"
 )
 
+// CSP allows only our own origin. The QR is drawn on a canvas and downloads
+// use blob: URLs, hence img-src data: blob:.
+const CSP = "default-src 'self'; img-src 'self' data: blob:; connect-src 'self'; " +
+	"frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+
+// Secure adds the security headers to every response of next.
+func Secure(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Content-Security-Policy", CSP)
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "no-referrer")
+		next.ServeHTTP(w, r)
+	})
+}
+
 // Handler serves the embedded static folder at / and GET /healthz.
 func Handler() http.Handler {
+	return Secure(handler())
+}
+
+func handler() http.Handler {
 	sub, err := fs.Sub(assets.Static, "static")
 	if err != nil {
 		// the embed directive guarantees the folder exists

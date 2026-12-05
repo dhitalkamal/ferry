@@ -93,3 +93,22 @@ func TestVendoredQRServed(t *testing.T) {
 		t.Error("vendored QR encoder lost its license header")
 	}
 }
+
+func TestSecurityHeaders(t *testing.T) {
+	for _, path := range []string{"/", "/healthz", "/js/main.js", "/missing"} {
+		resp, _ := get(t, path)
+		csp := resp.Header.Get("Content-Security-Policy")
+		for _, want := range []string{"default-src 'self'", "img-src 'self' data: blob:", "connect-src 'self'",
+			"frame-ancestors 'none'", "base-uri 'none'", "form-action 'self'"} {
+			if !strings.Contains(csp, want) {
+				t.Errorf("%s: CSP %q missing %q", path, csp, want)
+			}
+		}
+		if got := resp.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Errorf("%s: X-Content-Type-Options = %q", path, got)
+		}
+		if got := resp.Header.Get("Referrer-Policy"); got != "no-referrer" {
+			t.Errorf("%s: Referrer-Policy = %q", path, got)
+		}
+	}
+}

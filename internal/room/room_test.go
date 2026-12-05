@@ -25,6 +25,7 @@ func TestClientIP(t *testing.T) {
 		{"remote v6", req("[2001:db8::1]:4000"), false, "2001:db8::1"},
 		{"xff ignored untrusted", req("203.0.113.5:4000", "1.1.1.1"), false, "203.0.113.5"},
 		{"last xff entry", req("10.0.0.1:1", "9.9.9.9, 1.1.1.1, 198.51.100.7"), true, "198.51.100.7"},
+		{"two xff lines use the last", req("10.0.0.1:1", "1.1.1.1", "9.9.9.9, 198.51.100.7"), true, "198.51.100.7"},
 		{"garbage xff", req("203.0.113.5:4000", "not-an-ip"), true, "203.0.113.5"},
 		{"no xff trusted", req("203.0.113.5:4000"), true, "203.0.113.5"},
 	}
