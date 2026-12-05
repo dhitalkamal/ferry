@@ -41,10 +41,9 @@ func Handler() http.Handler {
 		w.Write([]byte("ok"))
 	})
 	mux.Handle("GET /", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// the page must never be served stale after an upgrade
-		if r.URL.Path == "/" || r.URL.Path == "/index.html" {
-			w.Header().Set("Cache-Control", "no-store")
-		}
+		// nothing may be served stale after an upgrade: the page and its
+		// scripts must match, and embedded files have no modtime to revalidate
+		w.Header().Set("Cache-Control", "no-store")
 		// no directory listings
 		if r.URL.Path != "/" && strings.HasSuffix(r.URL.Path, "/") {
 			http.NotFound(w, r)

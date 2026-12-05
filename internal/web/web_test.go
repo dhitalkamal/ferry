@@ -112,3 +112,14 @@ func TestSecurityHeaders(t *testing.T) {
 		}
 	}
 }
+
+// Assets change with every deploy and the embedded files carry no modification
+// time to revalidate against, so no cache (browser or CDN) may keep them.
+func TestAssetsNotCached(t *testing.T) {
+	for _, p := range []string{"/style.css", "/js/main.js", "/vendor/qrcode.js"} {
+		resp, _ := get(t, p)
+		if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+			t.Errorf("%s Cache-Control = %q, want no-store", p, got)
+		}
+	}
+}
