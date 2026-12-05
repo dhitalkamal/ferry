@@ -36,3 +36,25 @@ export function formatCountdown(ms: number): string {
   const s = total % 60;
   return `${m}:${String(s).padStart(2, "0")}`;
 }
+
+export function setLock(el: HTMLElement, hasKey: boolean): void {
+  el.textContent = hasKey ? "end-to-end encrypted" : "waiting for access";
+  el.classList.toggle("on", hasKey);
+}
+
+// A line of text followed by buttons, for the approve and confirm prompts.
+export function promptBox(text: string, buttons: Array<[string, () => void]>): HTMLElement {
+  const box = document.createElement("div");
+  box.className = "prompt";
+  const span = document.createElement("span");
+  span.textContent = text;
+  box.append(span);
+  for (const [label, fn] of buttons) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = label;
+    b.addEventListener("click", fn);
+    box.append(b);
+  }
+  return box;
+}

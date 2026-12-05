@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	readLimit  = 70 * 1024
+	readLimit  = 96 * 1024
 	sendBuffer = 32
 	writeWait  = 10 * time.Second
 )
@@ -33,6 +33,7 @@ type Message struct {
 	Type string `json:"type"`
 	From string `json:"from"`
 	Data string `json:"data"`
+	To   string `json:"to,omitempty"`
 }
 
 type client struct {
@@ -184,10 +185,14 @@ func (h *Hub) relay(key string, from *client, raw []byte) {
 		from.enqueue(encode(Message{Type: "pair-code", Data: code}))
 		return
 	}
-	if m.Type != "text" {
+	if m.Type != "text" && m.Type != "key-request" && m.Type != "key-grant" {
 		return
 	}
 	m.From = from.id
+	to := m.To
+	if m.Type != "key-grant" {
+		m.To = ""
+	}
 	b := encode(m)
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -195,7 +200,16 @@ func (h *Hub) relay(key string, from *client, raw []byte) {
 	if rm == nil {
 		return
 	}
-	rm.latest = b
+	if m.Type == "key-grant" {
+		// only the named client of this room; unknown ids are dropped
+		if c := rm.clients[to]; c != nil && to != from.id {
+			c.enqueue(b)
+		}
+		return
+	}
+	if m.Type == "text" {
+		rm.latest = b
+	}
 	for id, c := range rm.clients {
 		if id != from.id {
 			c.enqueue(b)

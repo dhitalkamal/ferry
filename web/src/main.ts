@@ -1,8 +1,24 @@
+import {
+  b64uDecode,
+  confirmCode,
+  decrypt,
+  encrypt,
+  exportRoomKey,
+  generateRoomKey,
+  importRoomKey,
+  makeGrant,
+  makeRequest,
+  openGrant,
+  type Request as KeyRequest,
+} from "./crypto.js";
+import { decide } from "./keyplan.js";
 import { Socket } from "./socket.js";
-import { debounce, formatCode, formatCountdown, setStatus, setText } from "./ui.js";
+import { debounce, formatCode, formatCountdown, promptBox, setLock, setStatus, setText } from "./ui.js";
 
 const CODE_TTL_MS = 5 * 60 * 1000;
 const RID_PATTERN = /^[A-Za-z0-9_-]{22}$/;
+const REQUEST_TTL_MS = 2 * 60 * 1000;
+const MAX_TEXT_BYTES = 64 * 1024;
 
 function el<T extends HTMLElement>(id: string): T | null {
   return document.getElementById(id) as T | null;
@@ -19,10 +35,33 @@ const qrCanvas = el<HTMLCanvasElement>("link-qr");
 const codeForm = el<HTMLFormElement>("code-form");
 const codeInput = el<HTMLInputElement>("code-input");
 const notice = el("notice");
+const lock = el("lock");
+const waiting = el("waiting");
+const approvals = el("approvals");
 
-function ridFromHash(): string | null {
-  const m = /^#room=(.+)$/.exec(location.hash);
-  return m && RID_PATTERN.test(m[1]) ? m[1] : null;
+// #room=<rid>&k=<key>; the fragment never goes to the server
+function parseHash(): { rid: string; k: string } | null {
+  const p = new URLSearchParams(location.hash.slice(1));
+  const rid = p.get("room");
+  if (!rid || !RID_PATTERN.test(rid)) return null;
+  return { rid, k: p.get("k") ?? "" };
+}
+
+function storedKey(rid: string): string | null {
+  try {
+    return localStorage.getItem(`wifi-clip:key:${rid}`);
+  } catch {
+    return null;
+  }
+}
+
+function storeKey(rid: string, raw: string | null): void {
+  try {
+    if (raw === null) localStorage.removeItem(`wifi-clip:key:${rid}`);
+    else localStorage.setItem(`wifi-clip:key:${rid}`, raw);
+  } catch {
+    // storage may be blocked; the key then lasts until the tab closes
+  }
 }
 
 function drawQR(canvas: HTMLCanvasElement, text: string): void {
@@ -47,7 +86,7 @@ function drawQR(canvas: HTMLCanvasElement, text: string): void {
   }
 }
 
-if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCanvas && codeForm && codeInput && notice) {
+if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCanvas && codeForm && codeInput && notice && lock && waiting && approvals) {
   status.textContent = "connecting...";
   let peers = 1;
   let rid = "";
@@ -56,6 +95,17 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
   // the socket switches to ?room= for reconnects
   let joiningCode = false;
   let countdown: number | undefined;
+
+  // key state
+  let roomKey: CryptoKey | null = null;
+  let peersKnown = false; // first peers message after the current hello
+  let keyReady = false; // false while the stored key for this rid is loading
+  let requesting: { req: KeyRequest; timer: number } | null = null;
+  let confirming = false; // a grant was opened and awaits the user's check
+  let incoming: string | null = null; // latest ciphertext seen, kept until a key arrives
+  let epoch = 0; // bumped on every hello so stale async work is dropped
+  let hashInfo = parseHash();
+  const approvalBoxes = new Map<string, HTMLElement>();
 
   const say = (msg: string) => {
     notice.textContent = msg;
@@ -75,16 +125,26 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
         socket.query = linked ? `room=${rid}` : "";
         say("could not join, try again");
       }
+      peersKnown = false;
       refreshStatus(false);
     },
     onMessage: (m) => {
       if (m.type === "text") {
-        setText(clip, m.data);
+        incoming = m.data;
+        void showIncoming();
       } else if (m.type === "peers") {
         peers = Number(m.data) || 1;
+        peersKnown = true;
         refreshStatus(true);
+        if (keyReady) void seekKey();
+      } else if (m.type === "key-request") {
+        void onKeyRequest(m.from, m.data);
+      } else if (m.type === "key-grant") {
+        void onKeyGrant(m.data);
       } else if (m.type === "hello") {
         rid = m.data;
+        peersKnown = false;
+        void loadKey(rid);
         if (joiningCode) {
           joiningCode = false;
           linked = true;
@@ -94,20 +154,180 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
         }
         refreshStatus(true);
       } else if (m.type === "pair-code") {
-        showCode(m.data);
+        void showCode(m.data);
       }
     },
   });
+
+
+  function applyKey(key: CryptoKey | null): void {
+    roomKey = key;
+    clip!.readOnly = key === null;
+    setLock(lock!, key !== null);
+  }
+
+  function clearRequest(): void {
+    if (requesting) window.clearTimeout(requesting.timer);
+    requesting = null;
+    confirming = false;
+    waiting!.hidden = true;
+    waiting!.replaceChildren();
+    approvalBoxes.forEach((b) => b.remove());
+    approvalBoxes.clear();
+  }
+
+  async function showIncoming(): Promise<void> {
+    if (incoming === null || !roomKey) return;
+    try {
+      setText(clip!, await decrypt(roomKey, rid, incoming));
+    } catch {
+      say("could not decrypt a message from another device");
+    }
+  }
+
+  // runs on every hello: stored key, then the link fragment, else none yet
+  async function loadKey(forRid: string): Promise<void> {
+    const my = ++epoch;
+    keyReady = false;
+    clearRequest();
+    applyKey(null);
+    let raw = storedKey(forRid);
+    if (!raw && hashInfo && hashInfo.rid === forRid && hashInfo.k) raw = hashInfo.k;
+    let key: CryptoKey | null = null;
+    if (raw) {
+      try {
+        key = await importRoomKey(raw);
+      } catch {
+        storeKey(forRid, null);
+      }
+    }
+    if (my !== epoch) return;
+    if (hashInfo && hashInfo.rid === forRid) {
+      // drop the key from the address bar once it is imported
+      hashInfo = null;
+      history.replaceState(null, "", `#room=${forRid}`);
+    }
+    keyReady = true;
+    if (key) {
+      storeKey(forRid, raw);
+      applyKey(key);
+      await showIncoming();
+    } else {
+      await seekKey();
+    }
+  }
+
+  // alone: make a key. Not alone: ask the others for it.
+  async function seekKey(): Promise<void> {
+    if (confirming) return;
+    const plan = decide({ hasKey: roomKey !== null, keyLoaded: keyReady, peersKnown, peers, requesting: requesting !== null });
+    if (plan === "wait" || plan === "none") return;
+    const my = epoch;
+    if (plan === "generate") {
+      const key = await generateRoomKey();
+      if (my !== epoch || roomKey) return;
+      await adopt(key);
+      return;
+    }
+    const req = await makeRequest();
+    if (my !== epoch || roomKey || requesting) return;
+    const timer = window.setTimeout(() => {
+      // a new request uses a fresh key pair
+      requesting = null;
+      void seekKey();
+    }, REQUEST_TTL_MS);
+    requesting = { req, timer };
+    waiting!.hidden = false;
+    waiting!.textContent = "Waiting for approval. Approve this device on one that is already in.";
+    socket.send({ type: "key-request", from: "", data: req.pub });
+  }
+
+  async function adopt(key: CryptoKey): Promise<void> {
+    const raw = await exportRoomKey(key);
+    storeKey(rid, raw);
+    clearRequest();
+    applyKey(key);
+    await showIncoming();
+  }
+
+  async function onKeyRequest(from: string, pub: string): Promise<void> {
+    if (!roomKey || !from) return;
+    const my = epoch;
+    let mine: KeyRequest;
+    let code: string;
+    try {
+      if (b64uDecode(pub).length !== 65) return;
+      mine = await makeRequest();
+      code = await confirmCode(mine.pub, pub);
+    } catch {
+      return;
+    }
+    if (my !== epoch || !roomKey) return;
+    approvalBoxes.get(from)?.remove();
+    const key = roomKey;
+    const done = () => {
+      window.clearTimeout(timer);
+      box.remove();
+      approvalBoxes.delete(from);
+    };
+    const box = promptBox(`A device wants to join - code ${code}`, [
+      [
+        "Approve",
+        async () => {
+          done();
+          try {
+            const g = await makeGrant(key, rid, pub, mine);
+            socket.send({ type: "key-grant", from: "", to: from, data: g.data });
+          } catch {
+            say("could not approve that device");
+          }
+        },
+      ],
+      ["Deny", done],
+    ]);
+    const timer = window.setTimeout(done, REQUEST_TTL_MS);
+    approvalBoxes.set(from, box);
+    approvals!.append(box);
+  }
+
+  // the first grant wins; the user compares the code before the key is kept
+  async function onKeyGrant(data: string): Promise<void> {
+    if (roomKey || !requesting || confirming) return;
+    const my = epoch;
+    let opened: { key: CryptoKey; code: string };
+    try {
+      opened = await openGrant(requesting.req, rid, data);
+    } catch {
+      return;
+    }
+    if (my !== epoch || roomKey || confirming) return;
+    confirming = true;
+    window.clearTimeout(requesting.timer);
+    const retry = () => {
+      confirming = false;
+      requesting = null;
+      waiting!.hidden = true;
+      void seekKey();
+    };
+    waiting!.hidden = false;
+    waiting!.replaceChildren(
+      promptBox(`Waiting for approval - code ${opened.code}. Same code on the other screen?`, [
+        ["Yes, join", () => void adopt(opened.key)],
+        ["No", retry],
+      ]),
+    );
+  }
 
   function stopCountdown(): void {
     window.clearInterval(countdown);
     countdown = undefined;
   }
 
-  function showCode(code: string): void {
+  async function showCode(code: string): Promise<void> {
     stopCountdown();
     codeEl!.textContent = formatCode(code);
-    drawQR(qrCanvas!, `${location.origin}/#room=${rid}`);
+    const k = roomKey ? `&k=${await exportRoomKey(roomKey)}` : "";
+    drawQR(qrCanvas!, `${location.origin}/#room=${rid}${k}`);
     const end = Date.now() + CODE_TTL_MS;
     const tick = () => {
       const left = end - Date.now();
@@ -135,6 +355,13 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
   });
 
   leaveBtn.addEventListener("click", () => {
+    storeKey(rid, null);
+    epoch++;
+    keyReady = false;
+    clearRequest();
+    applyKey(null);
+    incoming = null;
+    setText(clip, "");
     history.replaceState(null, "", location.pathname + location.search);
     linked = false;
     joiningCode = false;
@@ -174,16 +401,24 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
     }
   });
 
-  const hashRid = ridFromHash();
-  if (hashRid) {
+  applyKey(null);
+  if (hashInfo) {
     linked = true;
-    rid = hashRid;
-    socket.query = `room=${hashRid}`;
+    rid = hashInfo.rid;
+    socket.query = `room=${hashInfo.rid}`;
   }
   refreshStatus(false);
   status.textContent = "connecting...";
 
-  const sendText = debounce(() => socket.send({ type: "text", from: "", data: clip.value }), 300);
+  const sendText = debounce(async () => {
+    if (!roomKey) return;
+    if (new TextEncoder().encode(clip.value).length > MAX_TEXT_BYTES) {
+      say("text is over 64 KiB and was not sent");
+      return;
+    }
+    say("");
+    socket.send({ type: "text", from: "", data: await encrypt(roomKey, rid, clip.value) });
+  }, 300);
   clip.addEventListener("input", sendText);
   socket.connect();
 }

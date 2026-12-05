@@ -2,6 +2,7 @@ export interface Message {
   type: string;
   from: string;
   data: string;
+  to?: string;
 }
 
 export interface SocketEvents {

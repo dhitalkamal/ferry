@@ -103,3 +103,27 @@ button:focus-visible, input:focus-visible {
 }
 .timer, .hint { margin: 0.25rem 0; color: var(--muted); font-size: 0.9rem; }
 #link-qr { margin: 0.5rem auto; width: 11rem; height: 11rem; image-rendering: pixelated; }
+
+.lock {
+  display: inline-block;
+  margin: 0 0 0.75rem;
+  padding: 0.1rem 0.6rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+.lock.on {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.prompt {
+  margin: 0 0 0.75rem;
+  padding: 0.6rem 0.8rem;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.prompt button {
+  margin-left: 0.5rem;
+}

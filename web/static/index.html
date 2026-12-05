@@ -11,6 +11,9 @@
     <h1>wifi-clip</h1>
     <textarea id="clip" placeholder="Type or paste here; devices on your network see it" autofocus></textarea>
     <p id="status" role="status">connecting...</p>
+    <p id="lock" class="lock" role="status">waiting for access</p>
+    <div id="waiting" class="prompt" hidden></div>
+    <div id="approvals"></div>
     <div class="actions">
       <button id="link-btn" type="button">Link a device</button>
       <button id="leave-btn" type="button" hidden>Leave</button>

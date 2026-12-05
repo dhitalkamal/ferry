@@ -212,7 +212,7 @@ func TestOversizeClosesOnlyThatConnection(t *testing.T) {
 	e := newEnv(t)
 	a := e.dial("r1")
 	b := e.dial("r1")
-	big := strings.Repeat("x", 71*1024)
+	big := strings.Repeat("x", 97*1024)
 	ctx, cancel := context.WithTimeout(context.Background(), wait)
 	defer cancel()
 	_ = a.c.Write(ctx, websocket.MessageText, []byte(big))
@@ -283,5 +283,67 @@ func TestRoomDeletedWhenEmptyAndNoLeaks(t *testing.T) {
 			t.Fatalf("goroutines: %d before, %d after\n%s", before, runtime.NumGoroutine(), buf[:n])
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// expectNoType reads for a short time and fails if a message of typ arrives.
+func (cn *conn) expectNoType(t *testing.T, typ string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	for {
+		_, b, err := cn.c.Read(ctx)
+		if err != nil {
+			return
+		}
+		var m Message
+		if json.Unmarshal(b, &m) == nil && m.Type == typ {
+			t.Fatalf("unexpected %s message %q", typ, b)
+		}
+	}
+}
+
+// clients decide whether to make or request a room key from the first peers
+// count, so a joiner must get hello, then latest text, then peers.
+func TestJoinerOrderHelloTextPeers(t *testing.T) {
+	e := newEnv(t)
+	a := e.dial("r1")
+	a.send(t, Message{Type: "text", Data: "one"})
+	deadline := time.Now().Add(wait)
+	for {
+		e.hub.mu.Lock()
+		rm := e.hub.rooms[a.rid]
+		ok := rm != nil && rm.latest != nil
+		e.hub.mu.Unlock()
+		if ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("hub never stored latest text")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), wait)
+	defer cancel()
+	url := "ws" + strings.TrimPrefix(e.srv.URL, "http")
+	c, _, err := websocket.Dial(ctx, url, &websocket.DialOptions{
+		HTTPHeader: http.Header{"X-Test-Room": {"r1"}},
+	})
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { c.CloseNow() })
+	b := &conn{c: c}
+	first := b.next(t)
+	second := b.next(t)
+	third := b.next(t)
+	if first.Type != "hello" || first.Data != a.rid {
+		t.Errorf("first = %+v, want hello with rid %s", first, a.rid)
+	}
+	if second.Type != "text" || second.Data != "one" {
+		t.Errorf("second = %+v, want latest text", second)
+	}
+	if third.Type != "peers" || third.Data != "2" {
+		t.Errorf("third = %+v, want peers 2", third)
 	}
 }
