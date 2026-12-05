@@ -4,6 +4,16 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>ferry</title>
+  <meta name="theme-color" content="#f2f2f7" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Ferry">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icons/icon.svg" type="image/svg+xml">
+  <link rel="icon" href="/icons/favicon-32.png" type="image/png" sizes="32x32">
+  <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -24,8 +34,11 @@
 
   <div class="app" id="app">
     <header>
-      <div>
-        <h1>Ferry</h1>
+      <div class="brand">
+        <div class="title-row">
+          <img class="app-icon" src="/icons/icon.svg" width="28" height="28" alt="">
+          <h1>Ferry</h1>
+        </div>
         <div class="sub">
           <span id="dot" class="dot off" aria-hidden="true"></span>
           <span id="status" role="status">connecting...</span>
@@ -40,6 +53,7 @@
     </header>
 
     <main>
+      <section class="col-clip">
       <div class="section-label"><h2>Clipboard</h2></div>
       <div class="card clip">
         <textarea id="clip" aria-label="Clipboard text" placeholder="Type or paste here; devices on your network see it" autofocus></textarea>
@@ -52,6 +66,8 @@
         </div>
       </div>
 
+      </section>
+      <section class="col-files">
       <div class="section-label"><h2>Files</h2><span>expire after 24 h</span></div>
       <div id="drop-zone" class="card disabled">
         <input id="file-input" type="file" multiple hidden disabled>
@@ -60,8 +76,10 @@
           <span class="grow">Share a file</span>
         </button>
         <ul id="file-list" class="file-list"></ul>
+        <p class="empty">No files yet. Drop one here or tap Share a file.</p>
       </div>
       <p class="drop-hint">Drop files anywhere to share them. Up to 25 MiB each, encrypted before they leave this device.</p>
+      </section>
     </main>
   </div>
 

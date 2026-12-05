@@ -3,6 +3,7 @@ package web
 
 import (
 	"io/fs"
+	"mime"
 	"net/http"
 	"strings"
 
@@ -25,6 +26,12 @@ func Secure(next http.Handler) http.Handler {
 	})
 }
 
+func init() {
+	// the platform mime tables may lack these, which would break install
+	mime.AddExtensionType(".webmanifest", "application/manifest+json")
+	mime.AddExtensionType(".svg", "image/svg+xml")
+}
+
 // Handler serves the embedded static folder at / and GET /healthz. The
 // caller wraps it with Secure; main does that once for every route.
 func Handler() http.Handler {
@@ -40,6 +47,9 @@ func Handler() http.Handler {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Write([]byte("ok"))
 	})
+	// the service worker answers this POST; if it is not active the share
+	// must not reach the server, so refuse it without reading the body
+	mux.HandleFunc("POST /share-target", http.NotFound)
 	mux.Handle("GET /", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// nothing may be served stale after an upgrade: the page and its
 		// scripts must match, and embedded files have no modtime to revalidate

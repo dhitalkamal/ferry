@@ -1,6 +1,7 @@
 package web
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -121,5 +122,69 @@ func TestAssetsNotCached(t *testing.T) {
 		if got := resp.Header.Get("Cache-Control"); got != "no-store" {
 			t.Errorf("%s Cache-Control = %q, want no-store", p, got)
 		}
+	}
+}
+
+func TestPWAFiles(t *testing.T) {
+	cases := []struct{ path, ct string }{
+		{"/manifest.webmanifest", "application/manifest+json"},
+		{"/sw.js", "javascript"},
+		{"/icons/icon.svg", "image/svg+xml"},
+		{"/icons/icon-192.png", "image/png"},
+		{"/icons/icon-512.png", "image/png"},
+		{"/icons/icon-maskable-512.png", "image/png"},
+		{"/icons/apple-touch-icon.png", "image/png"},
+	}
+	for _, c := range cases {
+		resp, body := get(t, c.path)
+		if resp.StatusCode != 200 {
+			t.Errorf("%s: status = %d, want 200", c.path, resp.StatusCode)
+			continue
+		}
+		if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, c.ct) {
+			t.Errorf("%s: Content-Type = %q, want %q", c.path, ct, c.ct)
+		}
+		if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+			t.Errorf("%s: Cache-Control = %q, want no-store", c.path, got)
+		}
+		if body == "" {
+			t.Errorf("%s: empty body", c.path)
+		}
+	}
+}
+
+func TestManifestShareTarget(t *testing.T) {
+	_, body := get(t, "/manifest.webmanifest")
+	var m struct {
+		StartURL    string `json:"start_url"`
+		Display     string `json:"display"`
+		ShareTarget struct {
+			Action  string `json:"action"`
+			Method  string `json:"method"`
+			Enctype string `json:"enctype"`
+		} `json:"share_target"`
+	}
+	if err := json.Unmarshal([]byte(body), &m); err != nil {
+		t.Fatalf("manifest is not valid json: %v", err)
+	}
+	if m.StartURL != "/" || m.Display != "standalone" {
+		t.Errorf("start_url/display = %q/%q", m.StartURL, m.Display)
+	}
+	st := m.ShareTarget
+	if st.Action != "/share-target" || st.Method != "POST" || st.Enctype != "multipart/form-data" {
+		t.Errorf("share_target = %+v", st)
+	}
+}
+
+func TestShareTargetPostIsNotFound(t *testing.T) {
+	srv := httptest.NewServer(Secure(Handler()))
+	defer srv.Close()
+	resp, err := http.Post(srv.URL+"/share-target", "multipart/form-data; boundary=x", strings.NewReader("--x--"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 404 {
+		t.Errorf("status = %d, want 404", resp.StatusCode)
 	}
 }

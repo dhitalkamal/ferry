@@ -16,6 +16,8 @@ import {
 import { FileShare, type FileEntry } from "./files.js";
 import { decide } from "./keyplan.js";
 import { Latest, OfferGate, OfferQueue, decideIncoming, keyCandidates, nextTs, pendingFor, type PendingText } from "./races.js";
+import { appendShared, joinShared, sharedIdFromSearch, withoutShared } from "./share.js";
+import { deleteShared, readShared } from "./sharestore.js";
 import { Socket } from "./socket.js";
 import {
   Sheets,
@@ -356,6 +358,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
       applyKey(key);
       await showIncoming();
       void flushPending();
+      void applyShared();
     } else {
       await seekKey();
     }
@@ -402,6 +405,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
     applyKey(key);
     await showIncoming();
     void flushPending();
+    void applyShared();
   }
 
   // removes the approval box for a sender together with its timer
@@ -767,6 +771,41 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
   status.textContent = "connecting...";
   paintSync();
 
+  // content handed over by the Android share sheet: kept until the key is ready
+  let sharedId = sharedIdFromSearch(location.search);
+  let sharing = false;
+  async function applyShared(): Promise<void> {
+    const id = sharedId;
+    const key = roomKey;
+    if (!id || !key || !keyReady || sharing) return;
+    sharing = true;
+    try {
+      const item = await readShared(id);
+      if (roomKey !== key) return; // key changed meanwhile; try again on the next key
+      sharedId = null;
+      let done = true;
+      if (item) {
+        const text = joinShared(item.title, item.text, item.url);
+        if (text) {
+          clip!.value = appendShared(clip!.value, text);
+          onInput();
+          if (new TextEncoder().encode(clip!.value).length > MAX_TEXT_BYTES) done = false;
+        }
+        if (item.files.length) share.addFiles(item.files);
+      }
+      await deleteShared(id).catch(() => undefined);
+      history.replaceState(null, "", location.pathname + withoutShared(location.search) + location.hash);
+      if (done) ok("Shared to Ferry");
+    } catch {
+      sharedId = null;
+      say("could not read the shared content");
+    } finally {
+      sharing = false;
+    }
+  }
+
+  if (sharedId) toast.show("Will share once connected", true);
+
   // sends the newest unsent edit; keeps it when the socket or key is not ready
   async function flushPending(): Promise<void> {
     const key = roomKey;
@@ -815,4 +854,9 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
     clip.focus();
   });
   socket.connect();
+}
+
+if ("serviceWorker" in navigator) {
+  // network-only worker: makes the app installable and catches shares
+  navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => undefined);
 }

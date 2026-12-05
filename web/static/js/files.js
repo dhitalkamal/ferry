@@ -157,6 +157,9 @@ export class FileShare {
         this.els.input.disabled = !on;
         this.els.zone.classList.toggle("disabled", !on);
     }
+    addFiles(files) {
+        this.enqueue(files);
+    }
     enqueue(files) {
         if (!this.key) {
             this.els.say("waiting for the room key; files cannot be shared yet");
@@ -366,6 +369,9 @@ export class FileShare {
             items.push(li);
         }
         list.replaceChildren(...items);
+        const empty = this.els.zone.querySelector(".empty");
+        if (empty)
+            empty.hidden = items.length > 0;
         if (keepId && keepAct) {
             const again = Array.from(list.querySelectorAll("button")).find((b) => b.dataset.id === keepId && b.dataset.act === keepAct);
             again?.focus({ preventScroll: true });
