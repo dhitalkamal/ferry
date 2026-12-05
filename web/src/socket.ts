@@ -20,10 +20,16 @@ export class Socket {
   private delay = 1000;
   private timer: number | undefined;
   query = "";
+  private on = false;
 
   constructor(private events: SocketEvents) {}
 
+  get running(): boolean {
+    return this.on;
+  }
+
   connect(): void {
+    this.on = true;
     window.clearTimeout(this.timer);
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const q = this.query ? `?${this.query}` : "";
@@ -44,9 +50,19 @@ export class Socket {
       if (this.ws !== ws) return;
       this.ws = null;
       this.events.onClose();
+      if (!this.on) return;
       this.timer = window.setTimeout(() => this.connect(), this.delay);
       this.delay = Math.min(this.delay * 2, MAX_DELAY_MS);
     };
+  }
+
+  // Stops for good until connect() is called again; onClose does not fire.
+  close(): void {
+    this.on = false;
+    window.clearTimeout(this.timer);
+    const old = this.ws;
+    this.ws = null;
+    if (old) old.close();
   }
 
   // Drops the current connection and connects again with the current query.

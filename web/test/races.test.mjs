@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { GoneSet, Latest, OfferGate, OfferQueue, UserError, decideIncoming, keyCandidates, nextTs, pendingFor } from "../static/js/races.js";
+import { GateLease, GoneSet, Latest, Limiter, withinCap, OfferGate, OfferQueue, UserError, decideIncoming, keyCandidates, nextTs, pendingFor } from "../static/js/races.js";
 
 test("incoming older than last taken is stale", () => {
   assert.equal(decideIncoming(10, 10, null), "stale");
@@ -138,4 +138,78 @@ test("pending text is only for its own room", () => {
   assert.equal(pendingFor(p, "R1"), p);
   assert.equal(pendingFor(p, "R2"), null);
   assert.equal(pendingFor(null, "R1"), null);
+});
+
+test("key candidates: the home key is last and not repeated", () => {
+  assert.deepEqual(keyCandidates(null, null, "h"), ["h"]);
+  assert.deepEqual(keyCandidates("s", null, "h"), ["s", "h"]);
+  assert.deepEqual(keyCandidates("s", "l", "s"), ["s", "l"]);
+});
+
+test("two holders share one offer gate", () => {
+  let t = 0;
+  const gate = new OfferGate(() => t);
+  const main = new GateLease(gate, "main");
+  const disc = new GateLease(gate, "disc");
+  assert.equal(main.tryStart("x"), true);
+  assert.equal(disc.tryStart("x"), false); // same client id on the other socket still waits
+  assert.equal(disc.tryStart("y"), false);
+  disc.reset(); // not the holder: must not free the main offer
+  assert.equal(disc.tryStart("y"), false);
+  assert.equal(disc.reveal("x"), false);
+  assert.equal(main.reveal("x"), true);
+  main.approve();
+  assert.equal(disc.tryStart("y"), true);
+  assert.equal(main.tryStart("z"), false);
+  disc.reset();
+  assert.equal(main.tryStart("z"), true);
+});
+
+test("a stale holder cannot release a newer offer", () => {
+  let t = 0;
+  const gate = new OfferGate(() => t, 1000, 0);
+  const a = new GateLease(gate, "a");
+  const b = new GateLease(gate, "b");
+  assert.equal(a.tryStart("x"), true);
+  t = 2000; // a's offer expired
+  assert.equal(b.tryStart("y"), true);
+  a.reset();
+  assert.equal(a.tryStart("q"), false); // b still holds it
+});
+
+test("limiter runs at most n jobs at once, in order", async () => {
+  const l = new Limiter(2);
+  let now = 0;
+  let peak = 0;
+  const order = [];
+  const gates = [];
+  const job = (i) =>
+    l.run(async () => {
+      now++;
+      peak = Math.max(peak, now);
+      order.push(i);
+      await new Promise((go) => gates.push(go));
+      now--;
+    });
+  const all = [0, 1, 2, 3].map(job);
+  await new Promise((r) => setTimeout(r, 5));
+  assert.deepEqual(order, [0, 1]);
+  gates.shift()();
+  await new Promise((r) => setTimeout(r, 5));
+  assert.deepEqual(order, [0, 1, 2]);
+  while (gates.length || order.length < 4) {
+    gates.shift()?.();
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  await Promise.all(all);
+  assert.equal(peak, 2);
+});
+
+test("withinCap checks the header and the received length", () => {
+  assert.equal(withinCap("100", null, 100), true);
+  assert.equal(withinCap("101", null, 100), false);
+  assert.equal(withinCap(null, 101, 100), false);
+  assert.equal(withinCap(null, 100, 100), true);
+  assert.equal(withinCap("abc", null, 100), false);
+  assert.equal(withinCap(null, null, 100), true);
 });

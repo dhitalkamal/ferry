@@ -60,6 +60,8 @@
         <div class="clip-bar">
           <span id="sync-label">Not synced yet</span>
           <div class="tools">
+            <button id="history-btn" class="icon-btn" type="button">History</button>
+            <button id="paste-btn" class="icon-btn" type="button" disabled>Paste</button>
             <button id="copy-btn" class="icon-btn" type="button" disabled><svg aria-hidden="true"><use href="#i-copy"/></svg>Copy</button>
             <button id="clear-btn" class="icon-btn" type="button" disabled>Clear</button>
           </div>
@@ -133,7 +135,34 @@
       <ul id="devices-list" class="dev-list"></ul>
       <p id="devices-count" class="timer" aria-live="polite"></p>
       <div class="btns">
+        <button id="forget-btn" class="btn danger" type="button" hidden>Forget this device</button>
         <button id="devices-done" class="btn primary" type="button">Done</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="history-sheet" class="scrim" hidden>
+    <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="history-title" tabindex="-1">
+      <div class="grabber"></div>
+      <h2 id="history-title">History</h2>
+      <p class="timer">The last 10 texts, kept on this device only.</p>
+      <ul id="history-list" class="hist-list"></ul>
+      <p id="history-empty" class="empty">Nothing yet.</p>
+      <div class="btns">
+        <button id="history-clear" class="btn danger" type="button">Clear history</button>
+        <button id="history-done" class="btn primary" type="button">Done</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="preview-sheet" class="scrim" hidden>
+    <div class="sheet preview" role="dialog" aria-modal="true" aria-labelledby="preview-title" tabindex="-1">
+      <div class="grabber"></div>
+      <h2 id="preview-title"></h2>
+      <div class="preview-box"><img id="preview-img" alt=""></div>
+      <div class="btns">
+        <button id="preview-close" class="btn" type="button">Close</button>
+        <button id="preview-download" class="btn primary" type="button">Download</button>
       </div>
     </div>
   </div>

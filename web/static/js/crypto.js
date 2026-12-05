@@ -1,4 +1,5 @@
 // Pure WebCrypto helpers. Nothing here touches the DOM or the network.
+import { buildGrantPayload, parseGrantPayload } from "./home.js";
 import { sanitizeName } from "./names.js";
 const enc = new TextEncoder();
 const dec = new TextDecoder("utf-8", { fatal: true });
@@ -140,19 +141,19 @@ export async function checkCommitment(pub, commit) {
     }
 }
 // `mine` is the approver's one-time pair, sent as the key-offer.
-export async function makeGrant(roomKey, rid, requesterPub, mine) {
+export async function makeGrant(roomKey, rid, requesterPub, mine, home) {
     const wrap = await wrapKey(mine.priv, requesterPub, rid);
     const raw = new Uint8Array(await subtle.exportKey("raw", roomKey));
+    const payload = buildGrantPayload(raw, b64uEncode(raw), home);
     return {
-        data: await seal(wrap, rid, raw),
+        data: await seal(wrap, rid, new Uint8Array(payload)),
         code: await confirmCode(mine.pub, requesterPub),
     };
 }
 export async function openGrant(req, rid, offerPub, data) {
     const wrap = await wrapKey(req.priv, offerPub, rid);
-    const raw = await open(wrap, rid, data);
-    if (raw.length !== 32)
-        throw new Error("bad room key");
-    const key = await subtle.importKey("raw", raw, { name: "AES-GCM" }, true, ["encrypt", "decrypt"]);
-    return { key, code: await confirmCode(offerPub, req.pub) };
+    const bytes = await open(wrap, rid, data);
+    const p = parseGrantPayload(bytes, b64uDecode);
+    const key = await subtle.importKey("raw", new Uint8Array(p.raw), { name: "AES-GCM" }, true, ["encrypt", "decrypt"]);
+    return { key, code: await confirmCode(offerPub, req.pub), home: p.home };
 }

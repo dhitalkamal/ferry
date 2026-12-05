@@ -1,4 +1,4 @@
-import { GoneSet, UserError } from "./races.js";
+import { GoneSet, Limiter, UserError, withinCap } from "./races.js";
 import { decryptBytes, decryptMeta, encryptBytes, encryptMeta, fileAad, newFid } from "./crypto.js";
 // the server limit is 25 MiB of ciphertext, and encryption adds iv + tag
 const SEAL_OVERHEAD = 12 + 16;
@@ -29,6 +29,7 @@ export function fileKind(type) {
         return "pdf";
     return "doc";
 }
+export const MAX_THUMB_BYTES = 10 * 1024 * 1024;
 function hasFiles(ev) {
     return Array.from(ev.dataTransfer?.types ?? []).includes("Files") || (ev.dataTransfer?.files.length ?? 0) > 0;
 }
@@ -39,6 +40,39 @@ function svgIcon(id) {
     use.setAttribute("href", `#${id}`);
     svg.append(use);
     return svg;
+}
+// metered connection: do not fetch images on our own
+function saveData() {
+    const c = navigator.connection;
+    return c?.saveData === true;
+}
+// reads the body but gives up (null) once it passes cap bytes
+async function readCapped(resp, cap) {
+    if (!resp.body) {
+        const all = new Uint8Array(await resp.arrayBuffer());
+        return withinCap(null, all.length, cap) ? all : null;
+    }
+    const reader = resp.body.getReader();
+    const parts = [];
+    let n = 0;
+    for (;;) {
+        const { done, value } = await reader.read();
+        if (done)
+            break;
+        n += value.length;
+        if (!withinCap(null, n, cap)) {
+            await reader.cancel();
+            return null;
+        }
+        parts.push(value);
+    }
+    const out = new Uint8Array(n);
+    let at = 0;
+    for (const p of parts) {
+        out.set(p, at);
+        at += p.length;
+    }
+    return out;
 }
 export class FileShare {
     els;
@@ -51,6 +85,8 @@ export class FileShare {
     uploads = [];
     tick;
     gone = new GoneSet();
+    previewRow = null;
+    thumbLimit = new Limiter(2);
     constructor(els) {
         this.els = els;
         els.pick.addEventListener("click", () => els.input.click());
@@ -95,27 +131,82 @@ export class FileShare {
         // keeps "expires in" fresh and drops entries that ran out
         this.tick = window.setInterval(() => this.render(), 30_000);
         this.applyEnabled();
+        const pv = els.preview;
+        if (pv) {
+            pv.close.addEventListener("click", () => this.closePreview());
+            pv.download.addEventListener("click", () => {
+                if (this.previewRow)
+                    void this.download(this.previewRow);
+            });
+        }
+    }
+    closePreview() {
+        this.previewRow = null;
+        const pv = this.els.preview;
+        if (!pv)
+            return;
+        pv.root.hidden = true;
+        pv.img.removeAttribute("src");
+    }
+    openPreview(row) {
+        const pv = this.els.preview;
+        if (!pv || !row.thumb || !row.meta)
+            return;
+        this.previewRow = row;
+        pv.title.textContent = row.meta.name;
+        pv.img.alt = row.meta.name;
+        pv.img.src = row.thumb;
+        pv.root.hidden = false;
+    }
+    // frees the blob URL of a row that leaves the list
+    dropRow(row) {
+        if (row.thumb)
+            URL.revokeObjectURL(row.thumb);
+        row.thumb = undefined;
+        row.thumbing = false;
+        if (this.previewRow === row)
+            this.closePreview();
+    }
+    dropAll() {
+        for (const r of this.rows.values())
+            this.dropRow(r);
+        this.rows.clear();
     }
     setRid(rid) {
         this.rid = rid;
         this.gen++;
         this.queue = [];
         this.gone.clear();
-        this.rows.clear();
+        this.dropAll();
         this.render();
     }
     setKey(key) {
         this.key = key;
         this.gen++;
         this.applyEnabled();
-        for (const r of this.rows.values())
+        for (const r of this.rows.values()) {
+            this.dropRow(r);
             this.decryptRow(r);
+        }
         this.render();
     }
     setList(entries) {
-        this.rows.clear();
-        for (const e of entries)
-            this.addRow(e);
+        const old = this.rows;
+        this.rows = new Map();
+        for (const e of entries) {
+            const prev = old.get(e.id);
+            // the same file keeps its decrypted state and thumbnail
+            if (prev && prev.entry.meta === e.meta) {
+                prev.entry = e;
+                this.rows.set(e.id, prev);
+                old.delete(e.id);
+            }
+            else {
+                this.addRow(e);
+            }
+        }
+        for (const r of old.values())
+            this.dropRow(r);
         this.render();
     }
     add(entry) {
@@ -127,11 +218,17 @@ export class FileShare {
     }
     remove(id) {
         this.gone.add(id, Date.now());
+        const row = this.rows.get(id);
+        if (row)
+            this.dropRow(row);
         this.rows.delete(id);
         this.render();
     }
     addRow(entry) {
         const row = { entry, meta: undefined };
+        const prev = this.rows.get(entry.id);
+        if (prev)
+            this.dropRow(prev);
         this.rows.set(entry.id, row);
         this.decryptRow(row);
     }
@@ -149,6 +246,49 @@ export class FileShare {
         if (gen !== this.gen || this.rows.get(row.entry.id) !== row)
             return;
         row.meta = meta;
+        if (meta && fileKind(meta.type) === "img" && meta.size <= MAX_THUMB_BYTES && row.entry.size <= MAX_THUMB_BYTES + SEAL_OVERHEAD) {
+            if (saveData())
+                row.manual = true;
+            else
+                void this.loadThumb(row, gen);
+        }
+        this.render();
+    }
+    // at most two images load at a time; sizes are checked before decrypting
+    async loadThumb(row, gen) {
+        const key = this.key;
+        const rid = this.rid;
+        const meta = row.meta;
+        if (!key || !meta || row.thumb || row.thumbing)
+            return;
+        row.thumbing = true;
+        row.manual = false;
+        try {
+            await this.thumbLimit.run(async () => {
+                if (gen !== this.gen || this.rows.get(row.entry.id) !== row)
+                    return;
+                const cap = MAX_THUMB_BYTES + SEAL_OVERHEAD;
+                const resp = await fetch(`/api/rooms/${rid}/files/${row.entry.id}`, { cache: "no-store" });
+                if (!resp.ok || !withinCap(resp.headers.get("Content-Length"), null, cap))
+                    return;
+                const body = await readCapped(resp, cap);
+                if (!body)
+                    return;
+                const plain = await decryptBytes(key, fileAad(rid, meta.fid), body);
+                if (plain.length > MAX_THUMB_BYTES)
+                    return;
+                // the row may have left the list or the room changed while this ran
+                if (gen !== this.gen || this.rows.get(row.entry.id) !== row)
+                    return;
+                row.thumb = URL.createObjectURL(new Blob([plain], { type: meta.type }));
+            });
+        }
+        catch {
+            // no thumbnail: the icon stays
+        }
+        finally {
+            row.thumbing = false;
+        }
         this.render();
     }
     applyEnabled() {
@@ -292,6 +432,20 @@ export class FileShare {
         ico.append(svgIcon(kind === "img" ? "i-img" : "i-doc"));
         return ico;
     }
+    thumbButton(row, name) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "thumb";
+        b.setAttribute("aria-label", `Preview ${name}`);
+        b.dataset.id = row.entry.id;
+        b.dataset.act = "Preview";
+        const img = document.createElement("img");
+        img.alt = "";
+        img.src = row.thumb ?? "";
+        b.append(img);
+        b.addEventListener("click", () => this.openPreview(row));
+        return b;
+    }
     actButton(label, icon, row, fn, disabled = false) {
         const b = document.createElement("button");
         b.type = "button";
@@ -339,8 +493,13 @@ export class FileShare {
             li.append(this.iconBox(fileKind(up.type)), grow, label);
             items.push(li);
         }
+        for (const [id, r] of this.rows) {
+            if (Date.parse(r.entry.expires) <= now) {
+                this.dropRow(r);
+                this.rows.delete(id);
+            }
+        }
         const rows = Array.from(this.rows.values())
-            .filter((r) => Date.parse(r.entry.expires) > now)
             .sort((a, b) => Date.parse(a.entry.expires) - Date.parse(b.entry.expires));
         for (const row of rows) {
             const li = document.createElement("li");
@@ -365,7 +524,17 @@ export class FileShare {
                 sub.textContent = `${formatSize(row.entry.size)} - ${left}`;
             }
             grow.append(name, sub);
-            li.append(this.iconBox(fileKind(row.meta ? row.meta.type : "")), grow, this.actButton("Download", "i-down", row, () => void this.download(row), !row.meta), this.actButton("Delete", "i-trash", row, () => void this.del(row)));
+            li.append(row.thumb && row.meta ? this.thumbButton(row, row.meta.name) : this.iconBox(fileKind(row.meta ? row.meta.type : "")), grow, ...(row.manual && !row.thumb && row.meta
+                ? [
+                    this.actButton("Tap to preview", "i-img", row, () => {
+                        const gen = this.gen;
+                        void this.loadThumb(row, gen).then(() => {
+                            if (gen === this.gen && row.thumb)
+                                this.openPreview(row);
+                        });
+                    }),
+                ]
+                : []), this.actButton("Download", "i-down", row, () => void this.download(row), !row.meta), this.actButton("Delete", "i-trash", row, () => void this.del(row)));
             items.push(li);
         }
         list.replaceChildren(...items);

@@ -51,6 +51,8 @@ test("key request with a missing label parses with an empty label", () => {
   assert.deepEqual(parseKeyRequest('{"c":"COMMIT"}'), { commit: "COMMIT", label: "" });
   assert.equal(approveTitle(""), "A device wants to join");
   assert.equal(approveTitle("Pixel"), "Pixel wants to join");
+  assert.equal(approveTitle("Pixel", true), "Pixel wants to join your devices");
+  assert.equal(approveTitle("", true), "A device wants to join your devices");
 });
 
 test("key request with a too long label is capped on receive", () => {

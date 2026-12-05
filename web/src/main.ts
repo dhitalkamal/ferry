@@ -18,10 +18,12 @@ import {
 import { FileShare, type FileEntry } from "./files.js";
 import { decide } from "./keyplan.js";
 import { NAME_KEY, buildKeyRequest, defaultName, parseKeyRequest, sanitizeName } from "./names.js";
-import { Latest, OfferGate, OfferQueue, decideIncoming, keyCandidates, nextTs, pendingFor, type PendingText } from "./races.js";
+import { GateLease, Latest, OfferGate, OfferQueue, decideIncoming, keyCandidates, nextTs, pendingFor, type PendingText } from "./races.js";
 import { appendShared, joinShared, sharedIdFromSearch, withoutShared } from "./share.js";
 import { deleteShared, readShared } from "./sharestore.js";
-import { Socket } from "./socket.js";
+import { Socket, type Message } from "./socket.js";
+import { RID_PATTERN, acceptGrant, forgetAll, loadHome, openOnLoad, saveHome, type Home } from "./home.js";
+import { addHistory, firstLine, loadHistory, saveHistory } from "./history.js";
 import {
   Sheets,
   Toast,
@@ -42,7 +44,14 @@ import {
 } from "./ui.js";
 
 const CODE_TTL_MS = 5 * 60 * 1000;
-const RID_PATTERN = /^[A-Za-z0-9_-]{22}$/;
+const DISCOVERY_IDLE_MS = 5 * 60 * 1000; // hidden this long: drop the discovery socket
+
+interface HolderEnv {
+  send: (m: Message) => boolean;
+  key: () => CryptoKey | null; // the key to hand out, or null when this connection holds none
+  rid: () => string; // the room of the connection the request came in on
+  home?: () => string | undefined; // set on the discovery connection: the room the key belongs to
+}
 const REQUEST_TTL_MS = 2 * 60 * 1000;
 const OFFER_WAIT_MS = 20 * 1000; // requester: time a grant gets before the next offer is tried
 const MAX_TEXT_BYTES = 64 * 1024;
@@ -92,6 +101,15 @@ const dropZone = el("drop-zone");
 const pickBtn = el<HTMLButtonElement>("pick-btn");
 const fileInput = el<HTMLInputElement>("file-input");
 const fileList = el("file-list");
+const historyBtn = el<HTMLButtonElement>("history-btn")!;
+const pasteBtn = el<HTMLButtonElement>("paste-btn")!;
+const historySheet = el("history-sheet")!;
+const historyList = el("history-list")!;
+const historyEmpty = el("history-empty")!;
+const historyClear = el<HTMLButtonElement>("history-clear")!;
+const historyDone = el<HTMLButtonElement>("history-done")!;
+const forgetBtn = el<HTMLButtonElement>("forget-btn")!;
+const previewSheet = el("preview-sheet")!;
 
 // #room=<rid>&k=<key>; the fragment never goes to the server
 function parseHash(): { rid: string; k: string } | null {
@@ -100,6 +118,10 @@ function parseHash(): { rid: string; k: string } | null {
   if (!rid || !RID_PATTERN.test(rid)) return null;
   return { rid, k: p.get("k") ?? "" };
 }
+
+// set first thing when the user forgets this device: in-flight work must not
+// write anything back to storage after that
+let forgotten = false;
 
 function storedKey(rid: string): string | null {
   try {
@@ -110,6 +132,7 @@ function storedKey(rid: string): string | null {
 }
 
 function storeKey(rid: string, raw: string | null): void {
+  if (forgotten) return;
   try {
     if (raw === null) localStorage.removeItem(`ferry:key:${rid}`);
     else localStorage.setItem(`ferry:key:${rid}`, raw);
@@ -164,9 +187,6 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
     queue: OfferQueue;
     advance: number | undefined;
   } | null = null;
-  // holder side: one outstanding offer at a time
-  const gate = new OfferGate(Date.now);
-  let offer: { from: string; mine: KeyRequest; commit: string; label: string } | null = null;
 
   // device names: ours is stored; the others arrive end-to-end encrypted
   const loadName = (): string => {
@@ -188,7 +208,9 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
   // newest local edit not yet sent (socket closed or key not ready)
   let pending: PendingText | null = null;
   let hashInfo = parseHash();
-  const approvalBoxes = new Map<string, { box: HTMLElement; timer: number }>();
+  // the room this device always returns to, and its key
+  let home: Home | null = loadHome(localStorage);
+  let connected = false;
 
   // errors and short notices show as a toast; say("") clears it
   const toast = new Toast(toastBox, notice, toastBox.querySelector("use"));
@@ -196,7 +218,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
   const ok = (msg: string) => toast.show(msg, true);
   let lastSync = 0; // when text last went out or came in, ms; 0 = never
   let lastLink = ""; // the link the open Link device sheet shows
-  const sheets = new Sheets(app, [panel, enterSheet, devicesSheet, waiting, approvals]);
+  const sheets = new Sheets(app, [panel, enterSheet, devicesSheet, historySheet, previewSheet, waiting, approvals]);
   const paintSync = () => {
     syncLabel.textContent = lastSync ? (Date.now() - lastSync < 60_000 ? "Synced just now" : `Synced ${formatAgo(Date.now() - lastSync)}`) : "Not synced yet";
   };
@@ -213,6 +235,13 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
     list: fileList,
     overlay: dropOverlay,
     say,
+    preview: {
+      root: previewSheet,
+      img: el<HTMLImageElement>("preview-img")!,
+      title: el("preview-title")!,
+      close: el<HTMLButtonElement>("preview-close")!,
+      download: el<HTMLButtonElement>("preview-download")!,
+    },
   });
 
   const parseEntry = (data: string): FileEntry | null => {
@@ -225,9 +254,17 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
     }
   };
 
-  const refreshStatus = (connected: boolean) => {
-    setStatus(status, connected, peers, linked, dot);
-    leaveBtn.hidden = !linked;
+  const inHome = () => home !== null && rid === home.rid;
+  const refreshStatus = (up: boolean) => {
+    connected = up;
+    setStatus(status, up, peers, linked, dot, inHome());
+    leaveBtn.hidden = !linked || inHome();
+  };
+  const setHome = (h: Home) => {
+    home = h;
+    if (!forgotten) saveHome(localStorage, h);
+    refreshStatus(connected);
+    syncDiscovery();
   };
 
   const socket = new Socket({
@@ -268,7 +305,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
         refreshStatus(true);
         if (keyReady) void seekKey();
       } else if (m.type === "key-request") {
-        void onKeyRequest(m.from, m.data);
+        void mainHolder.onRequest(m.from, m.data);
       } else if (m.type === "presence") {
         void onPresence(m.from, m.data);
       } else if (m.type === "left") {
@@ -278,7 +315,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
       } else if (m.type === "key-offer") {
         void onKeyOffer(m.from, m.data);
       } else if (m.type === "key-reveal") {
-        void onKeyReveal(m.from, m.data);
+        void mainHolder.onReveal(m.from, m.data);
       } else if (m.type === "key-grant") {
         void onKeyGrant(m.from, m.data);
       } else if (m.type === "hello") {
@@ -292,7 +329,10 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
         // a ciphertext from the previous room must never meet this room's key
         incoming = null;
         share.setRid(rid);
+        clips = loadHistory(localStorage, rid);
+        if (!historySheet.hidden) paintHistory();
         void loadKey(rid);
+        syncDiscovery();
         if (joiningCode) {
           joiningCode = false;
           linked = true;
@@ -323,6 +363,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
     clip!.readOnly = key === null;
     copyBtn!.disabled = key === null;
     clearBtn!.disabled = key === null;
+    pasteBtn.disabled = key === null;
     setLock(lock!, key !== null);
     if (key) {
       void sendPresence();
@@ -331,6 +372,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
       names.clear();
       paintDevices();
     }
+    syncDiscovery();
   }
 
   async function sendPresence(): Promise<void> {
@@ -375,13 +417,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
     requesting = null;
     confirming = false;
     hideSheetRoot(waiting!);
-    approvalBoxes.forEach((b) => {
-      window.clearTimeout(b.timer);
-      b.box.remove();
-    });
-    approvalBoxes.clear();
-    offer = null;
-    gate.reset();
+    mainHolder.reset();
   }
 
   async function showIncoming(): Promise<void> {
@@ -397,6 +433,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
       lastTs = msg.ts;
       pending = null;
       setText(clip!, msg.t);
+      addClip(msg.t);
       markSynced();
     } catch {
       say("could not decrypt a message from another device");
@@ -414,7 +451,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
     let key: CryptoKey | null = null;
     let raw: string | null = null;
     // a corrupt stored key falls back to the one from the link, same run
-    for (const cand of keyCandidates(storedKey(forRid), fromLink)) {
+    for (const cand of keyCandidates(storedKey(forRid), fromLink, home && home.rid === forRid ? home.key : null)) {
       try {
         key = await importRoomKey(cand);
         raw = cand;
@@ -433,6 +470,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
     keyReady = true;
     if (key) {
       storeKey(forRid, raw);
+      if (fromLink !== null && raw !== null) setHome({ rid: forRid, key: raw });
       applyKey(key);
       await showIncoming();
       void flushPending();
@@ -473,12 +511,19 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
     socket.send({ type: "key-request", from: "", data: buildKeyRequest(commit, myName) });
   }
 
-  async function adopt(key: CryptoKey): Promise<void> {
+  // dest: the room the key belongs to, when a discovery grant named another one
+  async function adopt(key: CryptoKey, dest = ""): Promise<void> {
     const my = epoch;
     const forRid = rid;
     const raw = await exportRoomKey(key);
     if (my !== epoch || rid !== forRid) return;
-    storeKey(forRid, raw);
+    const target = dest && dest !== forRid ? dest : forRid;
+    storeKey(target, raw);
+    setHome({ rid: target, key: raw });
+    if (target !== forRid) {
+      switchRoom(target);
+      return;
+    }
     clearRequest();
     applyKey(key);
     await showIncoming();
@@ -486,42 +531,205 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
     void applyShared();
   }
 
-  // removes the approval box for a sender together with its timer
-  function dropBox(from: string): void {
-    const old = approvalBoxes.get(from);
-    if (!old) return;
-    window.clearTimeout(old.timer);
-    old.box.remove();
-    approvalBoxes.delete(from);
+  // moves this tab to another room whose key is already stored
+  function switchRoom(to: string): void {
+    epoch++;
+    keyReady = false;
+    clearRequest();
+    applyKey(null);
+    incoming = null;
+    lastTs = 0;
+    linked = true;
+    joiningCode = false;
+    hashInfo = null;
+    socket.query = `room=${to}`;
+    history.replaceState(null, "", `#room=${to}`);
+    closeLink();
+    ok("Joined your devices");
+    socket.reconnect();
   }
 
-  // holder: answer one request at a time. While an offer is outstanding,
-  // further requests are ignored, so a hostile server cannot collect many
-  // offers and look for one whose code matches.
-  async function onKeyRequest(from: string, data: string): Promise<void> {
-    if (!roomKey || !from) return;
-    const parsed = parseKeyRequest(data);
-    if (!parsed) return;
-    const { commit, label } = parsed;
-    const my = epoch;
-    try {
-      if (b64uDecode(commit).length !== 32) return;
-    } catch {
-      return;
+  // holder side of the key exchange. The main and the discovery connection
+  // share one gate, so the device has one outstanding offer in total.
+  const offerGate = new OfferGate(Date.now);
+  function makeHolder(env: HolderEnv, tag: string) {
+    const gate = new GateLease(offerGate, tag);
+    let offer: { from: string; mine: KeyRequest; commit: string; label: string } | null = null;
+    let gen = 0;
+    const boxes = new Map<string, { box: HTMLElement; timer: number }>();
+
+    const dropBox = (from: string): void => {
+      const old = boxes.get(from);
+      if (!old) return;
+      window.clearTimeout(old.timer);
+      old.box.remove();
+      boxes.delete(from);
+    };
+
+    // While an offer is outstanding further requests are ignored, so a hostile
+    // server cannot collect many offers and look for one whose code matches.
+    async function onRequest(from: string, data: string): Promise<void> {
+      if (!env.key() || !from) return;
+      const parsed = parseKeyRequest(data);
+      if (!parsed) return;
+      const { commit, label } = parsed;
+      const my = gen;
+      try {
+        if (b64uDecode(commit).length !== 32) return;
+      } catch {
+        return;
+      }
+      if (!gate.tryStart(from)) return;
+      let mine: KeyRequest;
+      try {
+        mine = await makeRequest();
+      } catch {
+        gate.deny();
+        return;
+      }
+      if (my !== gen || !env.key()) return;
+      dropBox(from);
+      offer = { from, mine, commit, label };
+      env.send({ type: "key-offer", from: "", to: from, data: mine.pub });
     }
-    if (!gate.tryStart(from)) return;
-    let mine: KeyRequest;
-    try {
-      mine = await makeRequest();
-    } catch {
-      gate.deny();
-      return;
+
+    // check the reveal against the commitment, then ask the user
+    async function onReveal(from: string, pubR: string): Promise<void> {
+      const o = offer;
+      if (!env.key() || !o || o.from !== from || !gate.reveal(from)) return;
+      const my = gen;
+      let code: string;
+      try {
+        if (b64uDecode(pubR).length !== 65 || !(await checkCommitment(pubR, o.commit))) {
+          gate.deny();
+          return;
+        }
+        code = await confirmCode(o.mine.pub, pubR);
+      } catch {
+        gate.deny();
+        return;
+      }
+      const key = env.key();
+      if (my !== gen || !key) return;
+      dropBox(from);
+      const forRid = env.rid();
+      const homeRid = env.home?.();
+      // only removes its own box and its own map entry
+      const done = () => {
+        window.clearTimeout(timer);
+        box.remove();
+        if (boxes.get(from)?.box === box) boxes.delete(from);
+      };
+      const box = approveSheet(
+        code,
+        o.label,
+        async () => {
+          done();
+          try {
+            const g = await makeGrant(key, forRid, pubR, o.mine, homeRid);
+            if (!env.send({ type: "key-grant", from: "", to: from, data: g.data })) {
+              gate.deny();
+              say("Could not approve - connection lost");
+              return;
+            }
+            gate.approve();
+            ok("Device approved");
+          } catch {
+            gate.deny();
+            say("could not approve that device");
+          }
+        },
+        () => {
+          done();
+          gate.deny();
+        },
+        homeRid !== undefined,
+      );
+      const timer = window.setTimeout(() => {
+        done();
+        gate.deny();
+      }, REQUEST_TTL_MS);
+      boxes.set(from, { box, timer });
+      approvals!.append(box);
     }
-    if (my !== epoch || !roomKey) return;
-    dropBox(from);
-    offer = { from, mine, commit, label };
-    socket.send({ type: "key-offer", from: "", to: from, data: mine.pub });
+
+    function reset(): void {
+      gen++;
+      boxes.forEach((b) => {
+        window.clearTimeout(b.timer);
+        b.box.remove();
+      });
+      boxes.clear();
+      offer = null;
+      gate.reset();
+    }
+
+    return { onRequest, onReveal, reset };
   }
+
+  const mainHolder = makeHolder({ send: (m) => socket.send(m), key: () => roomKey, rid: () => rid }, "main");
+
+  // Discovery: while this device sits in its home room it also listens in the
+  // network room, only to hand the home key to new devices. It never sends or
+  // shows text, files or names there.
+  let discRid = "";
+  let discSkip = ""; // the home rid that turned out to be the network room itself
+  let hiddenLong = false;
+  let hiddenTimer: number | undefined;
+  const disc = new Socket({
+    onOpen: () => undefined,
+    onClose: () => {
+      discRid = "";
+      discHolder.reset();
+    },
+    onMessage: (m) => {
+      if (m.type === "hello") {
+        discRid = m.data;
+        discHolder.reset();
+        if (home && m.data === home.rid) {
+          // the main connection already serves this room
+          discSkip = home.rid;
+          disc.close();
+          discRid = "";
+        }
+      } else if (m.type === "key-request") {
+        void discHolder.onRequest(m.from, m.data);
+      } else if (m.type === "key-reveal") {
+        void discHolder.onReveal(m.from, m.data);
+      }
+    },
+  });
+  const discHolder = makeHolder({
+    send: (m) => disc.send(m),
+    key: () => (home && rid === home.rid && discRid !== "" && discRid !== home.rid ? roomKey : null),
+    rid: () => discRid,
+    home: () => home?.rid,
+  }, "disc");
+
+  function syncDiscovery(): void {
+    // not tied to roomKey: the main socket clears it on every hello and an open approve box must survive that
+    const want = !forgotten && home !== null && rid === home.rid && discSkip !== home.rid && !hiddenLong;
+    if (want && !disc.running) disc.connect();
+    else if (!want && disc.running) {
+      disc.close();
+      discHolder.reset();
+      discRid = "";
+    }
+  }
+  document.addEventListener("visibilitychange", () => {
+    window.clearTimeout(hiddenTimer);
+    hiddenTimer = undefined;
+    if (document.hidden) {
+      hiddenTimer = window.setTimeout(() => {
+        hiddenLong = true;
+        syncDiscovery();
+      }, DISCOVERY_IDLE_MS);
+    } else if (hiddenLong) {
+      hiddenLong = false;
+      discSkip = "";
+      syncDiscovery();
+    }
+  });
 
   // requester: tries one offer at a time; the others wait in a short queue
   async function onKeyOffer(from: string, pubA: string): Promise<void> {
@@ -567,59 +775,6 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
     }, OFFER_WAIT_MS);
   }
 
-  // holder: check the reveal against the commitment, then ask the user
-  async function onKeyReveal(from: string, pubR: string): Promise<void> {
-    const o = offer;
-    if (!roomKey || !o || o.from !== from || !gate.reveal(from)) return;
-    const my = epoch;
-    let code: string;
-    try {
-      if (b64uDecode(pubR).length !== 65 || !(await checkCommitment(pubR, o.commit))) {
-        gate.deny();
-        return;
-      }
-      code = await confirmCode(o.mine.pub, pubR);
-    } catch {
-      gate.deny();
-      return;
-    }
-    if (my !== epoch || !roomKey) return;
-    dropBox(from);
-    const key = roomKey;
-    // only removes its own box and its own map entry
-    const done = () => {
-      window.clearTimeout(timer);
-      box.remove();
-      if (approvalBoxes.get(from)?.box === box) approvalBoxes.delete(from);
-    };
-    const box = approveSheet(
-      code,
-      o.label,
-      async () => {
-        done();
-        try {
-          const g = await makeGrant(key, rid, pubR, o.mine);
-          socket.send({ type: "key-grant", from: "", to: from, data: g.data });
-          gate.approve();
-          ok("Device approved");
-        } catch {
-          gate.deny();
-          say("could not approve that device");
-        }
-      },
-      () => {
-        done();
-        gate.deny();
-      },
-    );
-    const timer = window.setTimeout(() => {
-      done();
-      gate.deny();
-    }, REQUEST_TTL_MS);
-    approvalBoxes.set(from, { box, timer });
-    approvals!.append(box);
-  }
-
   // only the device we revealed to may grant; the user compares the code
   async function onKeyGrant(from: string, data: string): Promise<void> {
     if (roomKey || !requesting || confirming || !requesting.offerPub || from !== requesting.offerer) return;
@@ -628,11 +783,24 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
     const forRid = rid;
     // the request must still be the active one after every await
     const active = () => my === epoch && !roomKey && requesting === cur && rid === forRid;
+    // a grant may move us to another room only if we asked from the network room
+    const fromNetwork = !linked && home === null;
     let owned = false;
     let shown = false;
     try {
       const opened = await openGrant(cur.req, forRid, cur.offerPub, data);
       if (!active() || confirming) return;
+      const verdict = acceptGrant({ fromNetwork, rid: forRid, grantHome: opened.home });
+      if (verdict === "reject") {
+        // treated like a failed grant: ask again
+        window.clearTimeout(cur.timer);
+        window.clearTimeout(cur.advance);
+        requesting = null;
+        hideSheetRoot(waiting!);
+        say("that device sent a key for another room, asking again");
+        void seekKey();
+        return;
+      }
       confirming = true;
       owned = true;
       window.clearTimeout(cur.timer);
@@ -651,13 +819,13 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
           return;
         }
         try {
-          await adopt(opened.key);
+          await adopt(opened.key, verdict === "move" ? opened.home : "");
         } catch {
           say("could not save the room key, try again");
           if (active()) retry();
         }
       };
-      renderConfirm(waiting!, opened.code, () => void join(), retry);
+      renderConfirm(waiting!, opened.code, () => void join(), retry, verdict === "move");
       shown = true;
     } catch {
       // a grant that does not open is dropped; the request stays as it was
@@ -770,7 +938,19 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
     devEdit.hidden = false;
     devSelf.hidden = false;
   }
+  forgetBtn.addEventListener("click", () => {
+    if (!window.confirm("Forget this device? Its saved room, keys and clip history are deleted from this browser.")) return;
+    forgotten = true;
+    recordSoon.cancel();
+    socket.close();
+    disc.close();
+    discHolder.reset();
+    forgetAll(localStorage);
+    history.replaceState(null, "", location.pathname);
+    location.reload();
+  });
   status.addEventListener("click", () => {
+    forgetBtn.hidden = home === null;
     devicesSheet.hidden = false;
     stopEdit();
     paintDevices();
@@ -874,6 +1054,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
       return;
     }
     const code = formatCode(clean);
+    if (home && !window.confirm("Switch to this room? Your current devices will need to link again.")) return;
     say("");
     // a plain request tells us why a code is refused, which a failed
     // WebSocket handshake hides; it does not use up the code
@@ -903,10 +1084,29 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
   });
 
   applyKey(null);
-  if (hashInfo) {
+  const pageCode = new URLSearchParams(location.search).get("code");
+  let plan = openOnLoad({ home, hash: hashInfo, code: pageCode });
+  if (plan.kind === "link" && plan.confirm && !window.confirm("Switch to this room? Your current devices will need to link again.")) {
+    // keep the home; the link is dropped
+    hashInfo = null;
+    history.replaceState(null, "", location.pathname + location.search);
+    plan = openOnLoad({ home, hash: null, code: pageCode });
+  }
+  if (plan.kind === "link") {
     linked = true;
-    rid = hashInfo.rid;
-    socket.query = `room=${hashInfo.rid}`;
+    rid = plan.rid;
+    socket.query = `room=${plan.rid}`;
+  } else if (home) {
+    // a remembered device goes straight to its room with the stored key
+    linked = true;
+    rid = home.rid;
+    if (storedKey(home.rid) === null) storeKey(home.rid, home.key);
+    socket.query = `room=${home.rid}`;
+  }
+  if (plan.kind === "code") {
+    codeInput.value = cleanCode(plan.code);
+    enterSheet.hidden = false;
+    paintBoxes();
   }
   refreshStatus(false);
   status.textContent = "connecting...";
@@ -979,6 +1179,8 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
       return;
     }
     say("");
+    recordFor = rid;
+    recordSoon();
     pending = { rid, text: clip.value, ts: nextTs(Date.now(), Math.max(lastTs, pending ? pending.ts : 0)) };
     sendText();
   };
@@ -994,6 +1196,84 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
     onInput();
     clip.focus();
   });
+
+  // ---- clip history: kept on this device only ----
+  // one list per room, so a restore only offers this room's clips
+  let clips = loadHistory(localStorage, rid);
+  function addClip(text: string): void {
+    if (forgotten || !rid) return;
+    clips = addHistory(clips, text, Date.now());
+    saveHistory(localStorage, rid, clips);
+  }
+  // typing makes many texts; only the one left after a pause is kept
+  let recordFor = "";
+  const recordSoon = debounce(() => {
+    if (recordFor === rid) addClip(clip.value);
+  }, 2000);
+  function paintHistory(): void {
+    historyEmpty.hidden = clips.length > 0;
+    historyClear.disabled = clips.length === 0;
+    historyList.replaceChildren(
+      ...clips.map((c) => {
+        const li = document.createElement("li");
+        const b = document.createElement("button");
+        b.type = "button";
+        const t = document.createElement("span");
+        t.className = "h-text";
+        t.textContent = firstLine(c.t);
+        const when = document.createElement("span");
+        when.className = "h-time";
+        when.textContent = formatAgo(Date.now() - c.at);
+        b.append(t, when);
+        b.addEventListener("click", () => {
+          if (!roomKey) {
+            say("waiting for the room key");
+            return;
+          }
+          closeHistory();
+          clip!.value = c.t;
+          onInput();
+          addClip(c.t);
+          ok("Restored");
+        });
+        li.append(b);
+        return li;
+      }),
+    );
+  }
+  const closeHistory = () => {
+    historySheet.hidden = true;
+  };
+  historyBtn.addEventListener("click", () => {
+    paintHistory();
+    historySheet.hidden = false;
+  });
+  historyDone.addEventListener("click", closeHistory);
+  historyClear.addEventListener("click", () => {
+    clips = [];
+    if (!forgotten) saveHistory(localStorage, rid, clips);
+    paintHistory();
+  });
+  sheets.dismissible(historySheet, { can: () => true, dismiss: closeHistory });
+  sheets.dismissible(previewSheet, { can: () => true, dismiss: () => share.closePreview() });
+
+  pasteBtn.addEventListener("click", async () => {
+    if (!roomKey) return;
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text === "") {
+        say("The clipboard is empty");
+        return;
+      }
+      clip.value = text;
+      onInput();
+      addClip(text);
+      ok("Pasted");
+    } catch {
+      say("Paste not allowed - long-press the box and paste");
+    }
+  });
+
   socket.connect();
 }
 

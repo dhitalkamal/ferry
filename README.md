@@ -83,6 +83,23 @@ Server limits for public use: uploads only go to rooms with a connected device, 
 | `make web` | `npm run build:web`: compiles `web/src/*.ts` into `web/static/js/`. |
 | `make run` | `make build`, then starts `./bin/ferry` with default flags. |
 
+## What a device remembers
+
+Everything is in the browser's `localStorage`. Nothing here goes to the server.
+
+| Key | What | Why |
+| --- | --- | --- |
+| `ferry:home` | Room id and room key of your devices | The next visit opens that room at once, with no code or approval. The header shows "Your devices". |
+| `ferry:key:<rid>` | The key of each room this browser joined | Decrypts that room. |
+| `ferry:history` | The last 10 distinct texts, with times (under 200 KB) | The History button on the clipboard bar. |
+| `ferry:name` | This device's name | Shown to your other devices. |
+
+While a device is in its home room it keeps a second, quiet connection to the network room so a new device on the same network can ask to join without a code. It sends and shows nothing there except the Approve prompt. It closes after the tab has been hidden for 5 minutes.
+
+To forget: open the Devices sheet (tap the device count) and press "Forget this device". That deletes the home, all room keys and the history, then reloads into the network room. Clearing site data does the same. Joining another room by code or QR link asks first, because it replaces the home.
+
+Other buttons on the clipboard bar: Paste reads your system clipboard (the browser may ask permission; if it refuses, long-press the box and paste), and History restores an earlier text. Images up to 10 MB show a small preview in the file list; tap it for the full image.
+
 ## Device names
 
 Each device has a name, stored in the browser as `ferry:name`. It starts as a guess from the browser ("iPhone", "iPad", "Android phone", "Android tablet", "Mac", "Windows PC", "Linux PC", or "This device"). Click the device count in the header to open the Devices sheet. There you can edit the name (1 to 32 characters) and see the other devices by name.
@@ -121,5 +138,5 @@ Known limits:
 - Anyone who has a room link (QR or copied URL) has the key. Share it like a password.
 - A stranger in the same network room can slow down a join: it can answer first and never grant, so the new device waits up to 20 seconds per such offer, and a fake request can keep a holder busy for 30 seconds. Pairing by QR link avoids the exchange entirely.
 - The 4-digit confirm code is short. A malicious server gets one guess per join attempt, about 1 in 10,000, and you may see a failed join. A server can also replay an old text after you reload the page, because the newest-timestamp check lives in memory.
-- State is in memory. A restart forgets rooms, codes and the file list, and clears uploaded files. Browsers keep their keys in `localStorage`.
+- State is in memory. A restart forgets rooms, codes and the file list, and clears uploaded files. Browsers keep their keys and their home room in `localStorage`. Anyone who can read that storage (a shared computer, a browser extension) has the key, so use "Forget this device" on a computer that is not yours.
 - Files expire after 24 hours. Limits: 25 MiB per file, 20 files and 100 MiB per room. Text is capped at 64 KiB.

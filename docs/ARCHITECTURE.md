@@ -133,7 +133,45 @@ sequenceDiagram
   Note over C: key read from the URL fragment, never sent to the server
 ```
 
-### d. Sending text
+### d. Home room and the discovery connection
+
+After a device gets the room key (it made it, it received a grant, or it opened a QR link), it saves `{rid, key}` as its home in `localStorage` (`ferry:home`). The last one wins. On the next visit the page opens `/ws?room=<home rid>` and uses the stored key, with no code and no approval. A `?room=` join creates the room if it is empty, so this works after a restart or after everyone left.
+
+While a device sits in its home room it also keeps one second WebSocket to the network room (`/ws`, no query), called the discovery connection. That socket never sends or shows text, files or names. It only answers key requests as a holder, with the same commit-then-reveal rules, the same one-offer-at-a-time gate and the same Approve sheet as in (b). The one difference is the grant: the sealed box holds JSON `{"k": key, "r": home rid}` instead of the bare key. The new device, which sits in the network room with no key, opens it, saves `{r, k}` as its home and switches to `/ws?room=<r>`.
+
+```mermaid
+sequenceDiagram
+  participant H as Home device (in room H)
+  participant S as hub (server)
+  participant N as New device (network room N)
+  Note over H: main socket in room H, key stored
+  H->>S: GET /ws (discovery, no query)
+  S-->>H: hello (N)
+  N->>S: GET /ws
+  S-->>N: hello (N), peers (2)
+  N->>S: key-request (commitment, label)
+  S-->>H: key-request (on the discovery socket)
+  H->>S: key-offer (to N)
+  N->>S: key-reveal (to H)
+  Note over H: checks the commitment, shows the code, user taps Approve
+  H->>S: key-grant (box = {k, r = H}, sealed with room id N as salt and AAD)
+  S-->>N: key-grant
+  Note over N: user checks the code, "Yes, join"
+  Note over N: saves home {H, k}, then GET /ws?room=H
+  S-->>N: hello (H)
+```
+
+Details:
+
+- The first device ever, alone in the network room, makes a key as in (a) and saves the network room id as its home. Its main socket is already in that room, so no discovery socket is opened (the discovery socket closes when its hello names the home room). Grants from the main socket carry only the key, which the new device saves under the room it is in.
+- A grant that carries `r` equal to the current room, or no `r`, is handled as before. Old grants (32 raw key bytes) still open.
+- The header shows "Your devices (n)" in the home room.
+- "Forget this device" (Devices sheet) removes `ferry:home`, every `ferry:key:*` and `ferry:history`, and reloads into the network room.
+- Joining another room by code or QR link asks "Switch to this room? Your current devices will need to link again." and then replaces the home.
+- The discovery socket closes after the tab was hidden for 5 minutes and opens again when the tab is visible.
+- Page load picks the room with `openOnLoad` in `web/src/home.ts`: a link in the address first (confirm if it replaces the home), then a pairing code in `?code=` (opens the Enter code sheet), then the home, else the network room.
+
+### e. Sending text
 
 ```mermaid
 sequenceDiagram
@@ -148,7 +186,7 @@ sequenceDiagram
   Note over B: decrypt(roomKey, rid, data), fill the box
 ```
 
-### e. Sharing a file
+### f. Sharing a file
 
 ```mermaid
 sequenceDiagram
@@ -185,7 +223,8 @@ sequenceDiagram
 | 10 | [internal/files/files_test.go](../internal/files/files_test.go) | Limits, expiry and bad ids. | `t.TempDir`, `httptest.NewServer` |
 | 11 | [internal/web/web.go](../internal/web/web.go) and [web/embed.go](../web/embed.go) | How the page ends up inside the binary. | `embed`, `io/fs`, `http.FileServer` |
 | 12 | [web/src/keyplan.ts](../web/src/keyplan.ts) then [crypto.ts](../web/src/crypto.ts) | The smallest browser file, then the key exchange. | (TypeScript) pure functions |
-| 13 | [web/src/main.ts](../web/src/main.ts) | `loadKey`, `seekKey`, `onKeyRequest`, `onKeyGrant`. | (TypeScript) async state, the `epoch` counter that drops stale work |
+| 13 | [web/src/home.ts](../web/src/home.ts) and [history.ts](../web/src/history.ts) | What is saved on the device: home room, grant payload, clip history. | (TypeScript) pure functions with a fake `Storage` in the tests |
+| 14 | [web/src/main.ts](../web/src/main.ts) | `loadKey`, `seekKey`, `makeHolder`, `onKeyGrant`. | (TypeScript) async state, the `epoch` counter that drops stale work |
 
 ## 4. Wire messages
 

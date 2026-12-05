@@ -1,9 +1,13 @@
 import { approveTitle } from "./names.js";
 
-export function setStatus(el: HTMLElement, connected: boolean, peers: number, linked: boolean, dot?: HTMLElement | null): void {
+export function setStatus(el: HTMLElement, connected: boolean, peers: number, linked: boolean, dot?: HTMLElement | null, home = false): void {
   dot?.classList.toggle("off", !connected);
   if (!connected) {
     el.textContent = "reconnecting...";
+    return;
+  }
+  if (home) {
+    el.textContent = `Your devices (${peers})`;
     return;
   }
   const word = peers === 1 ? "device" : "devices";
@@ -20,12 +24,14 @@ export function setText(el: HTMLTextAreaElement, value: string): void {
   el.setSelectionRange(start, end);
 }
 
-export function debounce<A extends unknown[]>(fn: (...a: A) => void, ms: number): (...a: A) => void {
+export function debounce<A extends unknown[]>(fn: (...a: A) => void, ms: number): ((...a: A) => void) & { cancel: () => void } {
   let t: number | undefined;
-  return (...a: A) => {
+  const run = (...a: A) => {
     window.clearTimeout(t);
     t = window.setTimeout(() => fn(...a), ms);
   };
+  run.cancel = () => window.clearTimeout(t);
+  return run;
 }
 
 // 8 chars -> ABCD-2345
@@ -161,9 +167,9 @@ function button(label: string, cls: string, fn: () => void): HTMLButtonElement {
 }
 
 // Approve sheet for the key holder. The root has class "prompt".
-export function approveSheet(code: string, label: string, onApprove: () => void, onDeny: () => void): HTMLElement {
+export function approveSheet(code: string, label: string, onApprove: () => void, onDeny: () => void, toHome = false): HTMLElement {
   const root = make("div", "prompt scrim");
-  const { sheet, h } = makeSheet(approveTitle(label));
+  const { sheet, h } = makeSheet(approveTitle(label, toHome));
   const ico = make("div", "warn-ico");
   ico.append(icon("i-device"));
   sheet.append(
@@ -213,13 +219,13 @@ export function renderNoKey(root: HTMLElement): void {
 }
 
 // After the grant opened: the user compares the code on both screens.
-export function renderConfirm(root: HTMLElement, code: string, onYes: () => void, onNo: () => void): void {
+export function renderConfirm(root: HTMLElement, code: string, onYes: () => void, onNo: () => void, movesRoom = false): void {
   const { sheet, h } = makeSheet("Same code on the other screen?");
   const ico = make("div", "warn-ico");
   ico.append(icon("i-device"));
   const row = make("div", "btns");
   row.append(button("No", "", onNo), button("Yes, join", "primary", onYes));
-  sheet.append(ico, h, make("p", undefined, "Join only if both screens show the same code."), ...digits(code), row);
+  sheet.append(ico, h, make("p", undefined, movesRoom ? "This joins that device's private room. Join only if both screens show the same code." : "Join only if both screens show the same code."), ...digits(code), row);
   root.hidden = false;
   root.replaceChildren(sheet);
 }

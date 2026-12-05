@@ -46,7 +46,9 @@ export function parseKeyRequest(data: string): ParsedRequest | null {
   return { commit: r.c, label: sanitizeName(r.n) };
 }
 
-export function approveTitle(label: string): string {
+// toHome: the request came in on the discovery connection, so approving hands out the home key
+export function approveTitle(label: string, toHome = false): string {
   const l = sanitizeName(label);
-  return l ? `${l} wants to join` : "A device wants to join";
+  const tail = toHome ? "wants to join your devices" : "wants to join";
+  return l ? `${l} ${tail}` : `A device ${tail}`;
 }

@@ -63,9 +63,10 @@ export class Latest {
     }
 }
 // Keys to try in order: the stored one, then the one from the link.
-export function keyCandidates(stored, fromLink) {
+// The in-memory home key comes last, so a storage failure cannot fork the room.
+export function keyCandidates(stored, fromLink, homeKey = null) {
     const out = [];
-    for (const k of [stored, fromLink])
+    for (const k of [stored, fromLink, homeKey])
         if (k && !out.includes(k))
             out.push(k);
     return out;
@@ -105,6 +106,11 @@ export class OfferGate {
         this.since = this.now();
         this.revealed = false;
         return true;
+    }
+    // true while from holds the gate (an expired offer no longer does)
+    isOwner(from) {
+        this.expire();
+        return this.owner === from;
     }
     // a reveal counts only from the device the offer went to, once
     reveal(from) {
@@ -152,4 +158,79 @@ export class OfferQueue {
     get size() {
         return this.items.length;
     }
+}
+// One holder's view of a gate that other holders share. The device has at most
+// one outstanding offer in total; a holder that never started one cannot
+// release another holder's offer by resetting.
+export class GateLease {
+    gate;
+    tag;
+    id = "";
+    constructor(gate, tag) {
+        this.gate = gate;
+        this.tag = tag;
+    }
+    mine() {
+        return this.id !== "" && this.gate.isOwner(this.id);
+    }
+    tryStart(from) {
+        const id = `${this.tag}:${from}`;
+        if (!this.gate.tryStart(id))
+            return false;
+        this.id = id;
+        return true;
+    }
+    reveal(from) {
+        return this.gate.reveal(`${this.tag}:${from}`);
+    }
+    approve() {
+        if (this.mine())
+            this.gate.approve();
+        this.id = "";
+    }
+    deny() {
+        if (this.mine())
+            this.gate.deny();
+        this.id = "";
+    }
+    reset() {
+        if (this.mine())
+            this.gate.reset();
+        this.id = "";
+    }
+}
+// Runs at most n async jobs at a time, the rest wait in order.
+export class Limiter {
+    n;
+    active = 0;
+    waiting = [];
+    constructor(n) {
+        this.n = n;
+    }
+    async run(fn) {
+        if (this.active >= this.n)
+            await new Promise((go) => this.waiting.push(go));
+        else
+            this.active++;
+        try {
+            return await fn();
+        }
+        finally {
+            const next = this.waiting.shift();
+            if (next)
+                next(); // the slot passes to the next job
+            else
+                this.active--;
+        }
+    }
+}
+// A thumbnail download is skipped when the server header or the received
+// bytes say it is over the cap. header: Content-Length text or null.
+export function withinCap(header, received, cap) {
+    if (header !== null && header !== "") {
+        const n = Number(header);
+        if (!Number.isFinite(n) || n > cap)
+            return false;
+    }
+    return received === null || received <= cap;
 }
