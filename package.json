@@ -1,0 +1,14 @@
+{
+  "name": "ferry",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:web": "tsc -p tsconfig.json",
+    "icons": "node scripts/icons.mjs",
+    "test:web": "tsc -p tsconfig.json && node --test web/test/*.test.mjs"
+  },
+  "devDependencies": {
+    "@resvg/resvg-js": "^2.6.2",
+    "typescript": "^5.6.0"
+  }
+}
