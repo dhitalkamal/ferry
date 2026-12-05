@@ -1,3 +1,4 @@
+import { GoneSet, UserError } from "./races.js";
 import { decryptBytes, decryptMeta, encryptBytes, encryptMeta, fileAad, newFid, type FileMeta } from "./crypto.js";
 
 // the server limit is 25 MiB of ciphertext, and encryption adds iv + tag
@@ -49,6 +50,7 @@ export class FileShare {
   private queue: File[] = [];
   private uploading = false;
   private tick: number | undefined;
+  private gone = new GoneSet();
 
   constructor(private els: FileEls) {
     els.pick.addEventListener("click", () => els.input.click());
@@ -78,6 +80,7 @@ export class FileShare {
     this.rid = rid;
     this.gen++;
     this.queue = [];
+    this.gone.clear();
     this.rows.clear();
     this.render();
   }
@@ -97,11 +100,14 @@ export class FileShare {
   }
 
   add(entry: FileEntry): void {
+    // a delete can overtake the add; a late add for a deleted id is dropped
+    if (this.gone.has(entry.id, Date.now())) return;
     this.addRow(entry);
     this.render();
   }
 
   remove(id: string): void {
+    this.gone.add(id, Date.now());
     this.rows.delete(id);
     this.render();
   }
@@ -163,7 +169,7 @@ export class FileShare {
         try {
           await this.upload(f);
         } catch (err) {
-          this.els.say(err instanceof Error ? err.message : "upload failed");
+          this.els.say(err instanceof UserError ? err.message : "upload failed");
         }
       }
     } finally {
@@ -176,14 +182,14 @@ export class FileShare {
     const key = this.key;
     const rid = this.rid;
     const my = this.gen;
-    if (!key) throw new Error("waiting for the room key");
+    if (!key) throw new UserError("waiting for the room key");
     this.els.say("");
     const name = Array.from(file.name).slice(0, MAX_NAME_CHARS).join("");
     const fid = newFid();
     const meta = await encryptMeta(key, rid, { fid, name, type: file.type, size: file.size });
-    if (meta.length > MAX_META_CHARS) throw new Error(`${file.name} has too long a name`);
+    if (meta.length > MAX_META_CHARS) throw new UserError(`${file.name} has too long a name`);
     const body = await encryptBytes(key, fileAad(rid, fid), new Uint8Array(await file.arrayBuffer()));
-    if (my !== this.gen) throw new Error("room changed; upload cancelled");
+    if (my !== this.gen) throw new UserError("room changed; upload cancelled");
 
     const bar = this.els.progress;
     bar.hidden = false;
@@ -196,12 +202,12 @@ export class FileShare {
       xhr.upload.onprogress = (ev) => {
         if (ev.lengthComputable) bar.value = ev.loaded / ev.total;
       };
-      xhr.onerror = () => reject(new Error(`could not upload ${name}: network error`));
+      xhr.onerror = () => reject(new UserError(`could not upload ${name}: network error`));
       xhr.onload = () => {
         if (xhr.status === 201) resolve();
-        else if (xhr.status === 413) reject(new Error(`${name} is over 25 MiB and was not sent`));
-        else if (xhr.status === 507) reject(new Error("this room is full (20 files or 100 MiB); delete a file first"));
-        else reject(new Error(`could not upload ${name} (server said ${xhr.status})`));
+        else if (xhr.status === 413) reject(new UserError(`${name} is over 25 MiB and was not sent`));
+        else if (xhr.status === 507) reject(new UserError("this room is full (20 files or 100 MiB); delete a file first"));
+        else reject(new UserError(`could not upload ${name} (server said ${xhr.status})`));
       };
       xhr.send(body);
     });
@@ -213,7 +219,8 @@ export class FileShare {
     if (!key || !row.meta) return;
     try {
       const resp = await fetch(`/api/rooms/${rid}/files/${row.entry.id}`, { cache: "no-store" });
-      if (!resp.ok) throw new Error(resp.status === 404 ? "the file has expired or was deleted" : "download failed");
+      if (resp.status === 404) throw new UserError("the file has expired or was deleted");
+      if (!resp.ok) throw new Error("download failed");
       const plain = await decryptBytes(key, fileAad(rid, row.meta.fid), new Uint8Array(await resp.arrayBuffer()));
       const url = URL.createObjectURL(new Blob([plain], { type: "application/octet-stream" }));
       const a = document.createElement("a");
@@ -224,7 +231,7 @@ export class FileShare {
       a.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
     } catch (err) {
-      this.els.say(err instanceof Error && err.message.startsWith("the file") ? err.message : "could not download or decrypt the file");
+      this.els.say(err instanceof UserError ? err.message : "could not download or decrypt the file");
     }
   }
 

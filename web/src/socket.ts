@@ -58,9 +58,12 @@ export class Socket {
     this.connect();
   }
 
-  send(m: Message): void {
+  // false when the socket is not open, so the caller can keep the message
+  send(m: Message): boolean {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify(m));
+      return true;
     }
+    return false;
   }
 }
