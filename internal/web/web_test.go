@@ -74,3 +74,12 @@ func TestNotFound(t *testing.T) {
 		t.Errorf("status = %d, want 404", resp.StatusCode)
 	}
 }
+
+func TestNoDirectoryListing(t *testing.T) {
+	for _, p := range []string{"/js/", "/js"} {
+		resp, body := get(t, p)
+		if resp.StatusCode != 404 {
+			t.Errorf("%s status = %d, want 404 (body %q)", p, resp.StatusCode, body)
+		}
+	}
+}

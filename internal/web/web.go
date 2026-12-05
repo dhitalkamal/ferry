@@ -4,6 +4,7 @@ package web
 import (
 	"io/fs"
 	"net/http"
+	"strings"
 
 	assets "wifi-clip/web"
 )
@@ -26,6 +27,11 @@ func Handler() http.Handler {
 		// the page must never be served stale after an upgrade
 		if r.URL.Path == "/" || r.URL.Path == "/index.html" {
 			w.Header().Set("Cache-Control", "no-store")
+		}
+		// no directory listings
+		if r.URL.Path != "/" && strings.HasSuffix(r.URL.Path, "/") {
+			http.NotFound(w, r)
+			return
 		}
 		files.ServeHTTP(w, r)
 	}))

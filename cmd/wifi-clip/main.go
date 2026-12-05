@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"time"
 
+	"wifi-clip/internal/hub"
+	"wifi-clip/internal/room"
 	"wifi-clip/internal/web"
 )
 
@@ -27,16 +29,22 @@ func run(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("wifi-clip", flag.ContinueOnError)
 	fs.SetOutput(out)
 	addr := fs.String("addr", ":8080", "listen address")
-	// read by later tasks to trust X-Forwarded-For from a reverse proxy
+	// trust the last X-Forwarded-For entry when behind our own reverse proxy
 	trustProxy := fs.Bool("trust-proxy", false, "trust X-Forwarded-For")
 	if err := fs.Parse(args); err != nil {
 		return fmt.Errorf("parse flags: %w", err)
 	}
-	_ = trustProxy
+
+	h := hub.New()
+	mux := http.NewServeMux()
+	mux.Handle("GET /ws", h.Handler(func(r *http.Request) string {
+		return room.Key(room.ClientIP(r, *trustProxy))
+	}))
+	mux.Handle("/", web.Handler())
 
 	srv := &http.Server{
 		Addr:              *addr,
-		Handler:           web.Handler(),
+		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
