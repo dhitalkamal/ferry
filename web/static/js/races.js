@@ -8,6 +8,10 @@ export function decideIncoming(lastTs, msgTs, pendingTs) {
         return "keep-local";
     return "apply";
 }
+// The pending text if it belongs to room rid, else null.
+export function pendingFor(p, rid) {
+    return p && p.rid === rid ? p : null;
+}
 // The timestamp for a new local edit: after the clock and after anything seen.
 export function nextTs(now, lastTs) {
     return Math.max(now, lastTs + 1);
@@ -68,4 +72,84 @@ export function keyCandidates(stored, fromLink) {
 }
 // An error whose message is meant for the user.
 export class UserError extends Error {
+}
+// Key holder side: at most one offer is outstanding. It lasts until its
+// reveal arrives (then until the user answers) or ttlMs pass without a
+// reveal. After a deny or an expiry, no new offer for cooldownMs. This keeps
+// a hostile server from collecting many offers and picking a lucky match.
+export class OfferGate {
+    now;
+    ttlMs;
+    cooldownMs;
+    owner = null;
+    since = 0;
+    revealed = false;
+    blockedUntil = 0;
+    constructor(now, ttlMs = 30_000, cooldownMs = 3_000) {
+        this.now = now;
+        this.ttlMs = ttlMs;
+        this.cooldownMs = cooldownMs;
+    }
+    expire() {
+        if (this.owner !== null && !this.revealed && this.now() >= this.since + this.ttlMs) {
+            this.owner = null;
+            this.blockedUntil = this.since + this.ttlMs + this.cooldownMs;
+        }
+    }
+    // true when the request may be answered; the gate is then held by from
+    tryStart(from) {
+        this.expire();
+        if (this.owner !== null || this.now() < this.blockedUntil)
+            return false;
+        this.owner = from;
+        this.since = this.now();
+        this.revealed = false;
+        return true;
+    }
+    // a reveal counts only from the device the offer went to, once
+    reveal(from) {
+        this.expire();
+        if (this.owner !== from || this.revealed)
+            return false;
+        this.revealed = true;
+        return true;
+    }
+    // the user approved: the exchange is over
+    approve() {
+        this.owner = null;
+    }
+    // denied, timed out or failed: wait before the next offer
+    deny() {
+        this.owner = null;
+        this.blockedUntil = this.now() + this.cooldownMs;
+    }
+    // a new room or a left room starts clean
+    reset() {
+        this.owner = null;
+        this.revealed = false;
+        this.blockedUntil = 0;
+    }
+}
+// Requester side: offers that arrive while another one is being tried.
+export class OfferQueue {
+    max;
+    seen = new Set();
+    items = [];
+    constructor(max = 5) {
+        this.max = max;
+    }
+    // false when the sender was already seen or the queue is full
+    push(from, pub) {
+        if (this.seen.has(from) || this.items.length >= this.max)
+            return false;
+        this.seen.add(from);
+        this.items.push({ from, pub });
+        return true;
+    }
+    next() {
+        return this.items.shift();
+    }
+    get size() {
+        return this.items.length;
+    }
 }

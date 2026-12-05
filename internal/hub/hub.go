@@ -283,6 +283,10 @@ func (h *Hub) relay(key string, from *client, raw []byte) {
 	if m.Type == "pair-create" {
 		// the code goes to the sender only
 		code, err := h.Pairs.Create(key)
+		if errors.Is(err, pair.ErrCreateLimit) {
+			from.enqueue(encode(Message{Type: "pair-error", Data: "too many codes, wait a minute"}))
+			return
+		}
 		if err != nil {
 			return
 		}

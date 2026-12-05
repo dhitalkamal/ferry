@@ -89,10 +89,12 @@ func run(args []string, out io.Writer) error {
 	h.Files = store
 	store.OnEvent = h.Broadcast
 	store.Live = h.HasClients
-	mux := http.NewServeMux()
-	mux.Handle("GET /ws", h.Handler(func(r *http.Request) string {
+	keyOf := func(r *http.Request) string {
 		return room.Key(room.ClientIP(r, *trustProxy))
-	}))
+	}
+	store.KeyOf = keyOf
+	mux := http.NewServeMux()
+	mux.Handle("GET /ws", h.Handler(keyOf))
 	mux.Handle("/api/", store.Handler())
 	mux.Handle("/", web.Handler())
 
@@ -142,6 +144,10 @@ func run(args []string, out io.Writer) error {
 	sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	shutErr := srv.Shutdown(sctx)
+	if shutErr != nil {
+		// end running upload handlers before the data dir is removed
+		srv.Close()
+	}
 	stopSweepers()
 	if shutErr != nil {
 		return fmt.Errorf("shutdown: %w", shutErr)

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { GoneSet, Latest, UserError, decideIncoming, keyCandidates, nextTs } from "../static/js/races.js";
+import { GoneSet, Latest, OfferGate, OfferQueue, UserError, decideIncoming, keyCandidates, nextTs, pendingFor } from "../static/js/races.js";
 
 test("incoming older than last taken is stale", () => {
   assert.equal(decideIncoming(10, 10, null), "stale");
@@ -61,4 +61,81 @@ test("user error is an Error with its message", () => {
   const e = new UserError("x");
   assert.equal(e instanceof Error, true);
   assert.equal(e.message, "x");
+});
+
+function gateAt() {
+  const clock = { t: 1000 };
+  return { clock, gate: new OfferGate(() => clock.t, 30000, 3000) };
+}
+
+test("a second request is ignored while an offer is outstanding", () => {
+  const { gate } = gateAt();
+  assert.equal(gate.tryStart("a"), true);
+  assert.equal(gate.tryStart("b"), false);
+  assert.equal(gate.tryStart("a"), false);
+});
+
+test("an offer with no reveal expires after 30 s, then 3 s of cooldown", () => {
+  const { clock, gate } = gateAt();
+  assert.equal(gate.tryStart("a"), true);
+  clock.t += 29999;
+  assert.equal(gate.tryStart("b"), false);
+  clock.t += 1;
+  assert.equal(gate.tryStart("b"), false);
+  clock.t += 2999;
+  assert.equal(gate.tryStart("b"), false);
+  clock.t += 1;
+  assert.equal(gate.tryStart("b"), true);
+});
+
+test("a revealed offer stays held until the user answers", () => {
+  const { clock, gate } = gateAt();
+  gate.tryStart("a");
+  assert.equal(gate.reveal("b"), false);
+  assert.equal(gate.reveal("a"), true);
+  assert.equal(gate.reveal("a"), false);
+  clock.t += 120000;
+  assert.equal(gate.tryStart("b"), false);
+  gate.approve();
+  assert.equal(gate.tryStart("b"), true);
+});
+
+test("after a deny the next offer waits 3 s", () => {
+  const { clock, gate } = gateAt();
+  gate.tryStart("a");
+  gate.reveal("a");
+  gate.deny();
+  assert.equal(gate.tryStart("b"), false);
+  clock.t += 2999;
+  assert.equal(gate.tryStart("b"), false);
+  clock.t += 1;
+  assert.equal(gate.tryStart("b"), true);
+});
+
+test("reset frees the gate at once", () => {
+  const { gate } = gateAt();
+  gate.tryStart("a");
+  gate.deny();
+  gate.reset();
+  assert.equal(gate.tryStart("b"), true);
+});
+
+test("offer queue keeps 5 distinct senders in order", () => {
+  const q = new OfferQueue(5);
+  assert.equal(q.push("a", "pa"), true);
+  assert.equal(q.push("a", "pa2"), false);
+  for (const id of ["b", "c", "d", "e"]) assert.equal(q.push(id, "p" + id), true);
+  assert.equal(q.push("f", "pf"), false);
+  assert.deepEqual(q.next(), { from: "a", pub: "pa" });
+  assert.equal(q.push("f", "pf"), true);
+  // a sender that was already taken out is not queued again
+  assert.equal(q.push("a", "pa"), false);
+  assert.equal(q.size, 5);
+});
+
+test("pending text is only for its own room", () => {
+  const p = { rid: "R1", text: "x", ts: 1 };
+  assert.equal(pendingFor(p, "R1"), p);
+  assert.equal(pendingFor(p, "R2"), null);
+  assert.equal(pendingFor(null, "R1"), null);
 });

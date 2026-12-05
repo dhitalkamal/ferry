@@ -95,10 +95,12 @@ sequenceDiagram
   Note over B: makeRequest (one-time ECDH pair pubB)
   B->>S: key-request (data = SHA-256(pubB), a commitment)
   S-->>A: key-request (from = B's id)
+  Note over A: OfferGate: only one offer at a time. Ignores further requests while one is outstanding (30 s without a reveal, then 3 s pause; 3 s pause after Deny)
   Note over A: makeRequest (fresh pair pubA), answers without a click
   A->>S: key-offer (to = B, data = pubA)
   S-->>B: key-offer (only B gets it)
-  Note over B: takes the first offer only, remembers A's id
+  Note over B: reveals to the first offer, queues up to 5 more (distinct senders). No grant in 20 s: reveal to the next one, new code
+  Note over B: remembers the id it revealed to
   B->>S: key-reveal (to = A, data = pubB)
   S-->>A: key-reveal (only A gets it)
   Note over B: shows "Waiting for approval - code NNNN"
@@ -200,6 +202,7 @@ All WebSocket messages are JSON: `{type, from, data, to?}`. The hub only reads `
 | `key-reveal` | client to server to one client | Only the client named in `to` (same room, not the sender). Not replayed. | The requester's public ECDH key (base64url). |
 | `key-grant` | client to server to one client | Only the client named in `to` (same room, not the sender). Not replayed. | The wrapped room key (base64url of iv + AES-GCM). The requester accepts it only when `from` is the offerer it revealed to. |
 | `pair-create` | client to server | The hub only | Empty. |
+| `pair-error` | server to client | The client that asked | Text for the user, sent when the room is over the 5 codes per minute limit ("too many codes, wait a minute"). |
 | `pair-code` | server to client | The client that asked | 8-character code. |
 | `file` | server to clients | Everyone in the room, including the uploader | One file entry as JSON. |
 | `file-gone` | server to clients | Everyone in the room | The file id. |

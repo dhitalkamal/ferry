@@ -25,12 +25,9 @@ func Secure(next http.Handler) http.Handler {
 	})
 }
 
-// Handler serves the embedded static folder at / and GET /healthz.
+// Handler serves the embedded static folder at / and GET /healthz. The
+// caller wraps it with Secure; main does that once for every route.
 func Handler() http.Handler {
-	return Secure(handler())
-}
-
-func handler() http.Handler {
 	sub, err := fs.Sub(assets.Static, "static")
 	if err != nil {
 		// the embed directive guarantees the folder exists

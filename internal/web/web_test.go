@@ -10,7 +10,7 @@ import (
 
 func get(t *testing.T, path string) (*http.Response, string) {
 	t.Helper()
-	srv := httptest.NewServer(Handler())
+	srv := httptest.NewServer(Secure(Handler()))
 	t.Cleanup(srv.Close)
 	resp, err := http.Get(srv.URL + path)
 	if err != nil {

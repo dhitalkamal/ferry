@@ -28,8 +28,11 @@ const (
 	DefaultMaxStorage = 2 << 30
 	DefaultMaxRooms   = 1000
 	DefaultTTL        = 24 * time.Hour
-	maxMeta           = 2048
-	tmpPrefix         = ".tmp-"
+	// DefaultMaxUploadsPerKey bounds uploads in flight per client key, so
+	// slow bodies from one network cannot use up the global caps.
+	DefaultMaxUploadsPerKey = 4
+	maxMeta                 = 2048
+	tmpPrefix               = ".tmp-"
 	// transferWait is the per-request body deadline for uploads and downloads.
 	transferWait = 10 * time.Minute
 )
@@ -70,6 +73,13 @@ type Store struct {
 	// to any other room are refused, so a nil Live refuses all uploads.
 	Live func(rid string) bool
 
+	// KeyOf maps a request to its client key, the same function the hub
+	// uses. When nil, uploads are not limited per client.
+	KeyOf func(*http.Request) string
+
+	// MaxUploadsPerKey caps uploads in flight per client key.
+	MaxUploadsPerKey int
+
 	// OnEvent is called after a change, with typ "file" (data is the Entry
 	// as JSON) or "file-gone" (data is the id). Set it before serving.
 	OnEvent func(rid, typ, data string)
@@ -77,8 +87,9 @@ type Store struct {
 	dir string
 	now func() time.Time
 
-	mu    sync.Mutex
-	rooms map[string]*roomFiles
+	mu      sync.Mutex
+	rooms   map[string]*roomFiles
+	uploads map[string]int // client key -> uploads in flight
 }
 
 // New prepares dir and empties it of blobs from an earlier run: the index
@@ -102,15 +113,17 @@ func New(dir string, now func() time.Time) (*Store, error) {
 		}
 	}
 	return &Store{
-		MaxBody:    DefaultMaxBody,
-		MaxFiles:   DefaultMaxFiles,
-		MaxTotal:   DefaultMaxTotal,
-		TTL:        DefaultTTL,
-		MaxStorage: DefaultMaxStorage,
-		MaxRooms:   DefaultMaxRooms,
-		dir:        dir,
-		now:        now,
-		rooms:      map[string]*roomFiles{},
+		MaxBody:          DefaultMaxBody,
+		MaxFiles:         DefaultMaxFiles,
+		MaxTotal:         DefaultMaxTotal,
+		TTL:              DefaultTTL,
+		MaxStorage:       DefaultMaxStorage,
+		MaxRooms:         DefaultMaxRooms,
+		MaxUploadsPerKey: DefaultMaxUploadsPerKey,
+		dir:              dir,
+		now:              now,
+		rooms:            map[string]*roomFiles{},
+		uploads:          map[string]int{},
 	}, nil
 }
 
@@ -274,6 +287,26 @@ func (s *Store) release(rid string, size int64) {
 	}
 }
 
+func (s *Store) acquireUpload(key string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.uploads[key] >= s.MaxUploadsPerKey {
+		return false
+	}
+	s.uploads[key]++
+	return true
+}
+
+func (s *Store) releaseUpload(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.uploads[key] <= 1 {
+		delete(s.uploads, key)
+		return
+	}
+	s.uploads[key]--
+}
+
 // extendDeadline sets a transferWait deadline with set. Writers with no
 // deadline support (test recorders) are left alone.
 func extendDeadline(set func(time.Time) error) {
@@ -298,6 +331,14 @@ func (s *Store) upload(w http.ResponseWriter, r *http.Request) {
 	if r.ContentLength > s.MaxBody {
 		http.Error(w, "file too large", http.StatusRequestEntityTooLarge)
 		return
+	}
+	if s.KeyOf != nil {
+		key := s.KeyOf(r)
+		if !s.acquireUpload(key) {
+			http.Error(w, "too many uploads at once", http.StatusTooManyRequests)
+			return
+		}
+		defer s.releaseUpload(key)
 	}
 	size := r.ContentLength
 	if st := s.reserve(rid, size); st != 0 {
@@ -346,6 +387,12 @@ func (s *Store) upload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// the room may have emptied during a slow upload. Live takes the hub lock,
+	// so it must be called before s.mu, never under it.
+	if !s.Live(rid) {
+		http.Error(w, "no such room", http.StatusNotFound)
+		return
+	}
 	e := Entry{ID: id, Meta: meta, Size: n}
 	s.mu.Lock()
 	rf := s.rooms[rid]

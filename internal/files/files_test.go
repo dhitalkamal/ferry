@@ -613,3 +613,103 @@ func TestDownloadHasNosniff(t *testing.T) {
 		t.Errorf("X-Content-Type-Options = %q, want nosniff", got)
 	}
 }
+
+// slowUpload starts an upload whose body stays open until the returned
+// pipe is closed. The result arrives on the channel.
+func (e *env) slowUpload(rid string, size int64) (*io.PipeWriter, <-chan *http.Response) {
+	e.t.Helper()
+	pr, pw := io.Pipe()
+	req, err := http.NewRequest("POST", e.srv.URL+"/api/rooms/"+rid+"/files", pr)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	req.ContentLength = size
+	req.Header.Set("X-Meta", meta)
+	done := make(chan *http.Response, 1)
+	go func() {
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			e.t.Error(err)
+			done <- nil
+			return
+		}
+		done <- resp
+	}()
+	return pw, done
+}
+
+func (e *env) waitPending(n int) {
+	e.t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if got, _ := e.pendingState(); got == n {
+			return
+		}
+		if time.Now().After(deadline) {
+			e.t.Fatalf("pending uploads never reached %d", n)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestRoomGoneBeforeCommitIs404AndReleases(t *testing.T) {
+	e := newEnv(t)
+	pw, done := e.slowUpload(ridA, 8)
+	e.waitPending(1)
+	e.mu.Lock()
+	e.offline[ridA] = true
+	e.mu.Unlock()
+	pw.Write(make([]byte, 8))
+	pw.Close()
+	resp := <-done
+	if resp == nil {
+		t.Fatal("no response")
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", resp.StatusCode)
+	}
+	if n := len(e.store.List(ridA)); n != 0 {
+		t.Errorf("%d files listed, want none", n)
+	}
+	if n, b := e.pendingState(); n != 0 || b != 0 {
+		t.Errorf("reservation left: %d uploads, %d bytes", n, b)
+	}
+	list, err := os.ReadDir(e.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 0 {
+		t.Errorf("data dir has %d entries, want none", len(list))
+	}
+}
+
+func TestUploadsPerKeyAreLimitedTo4(t *testing.T) {
+	e := newEnv(t)
+	e.store.KeyOf = func(r *http.Request) string { return r.Header.Get("X-Key") }
+	var writers []*io.PipeWriter
+	var dones []<-chan *http.Response
+	for i := 0; i < DefaultMaxUploadsPerKey; i++ {
+		pw, done := e.slowUpload(ridA, 1)
+		writers, dones = append(writers, pw), append(dones, done)
+	}
+	e.waitPending(DefaultMaxUploadsPerKey)
+	if resp := e.upload(ridA, []byte("x")); resp.StatusCode != http.StatusTooManyRequests {
+		t.Errorf("5th upload status = %d, want 429", resp.StatusCode)
+	}
+	other := e.do("POST", "/api/rooms/"+ridB+"/files", bytes.NewReader([]byte("x")),
+		map[string]string{"X-Meta": meta, "X-Key": "other"})
+	if other.StatusCode != http.StatusCreated {
+		t.Errorf("other key status = %d, want 201", other.StatusCode)
+	}
+	for i, pw := range writers {
+		pw.Write([]byte("x"))
+		pw.Close()
+		if r := <-dones[i]; r != nil {
+			r.Body.Close()
+		}
+	}
+	if resp := e.upload(ridA, []byte("x")); resp.StatusCode != http.StatusCreated {
+		t.Errorf("upload after release status = %d, want 201", resp.StatusCode)
+	}
+}

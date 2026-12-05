@@ -1,5 +1,5 @@
 import {
-    b64uDecode,
+  b64uDecode,
   checkCommitment,
   commitment,
   confirmCode,
@@ -15,13 +15,14 @@ import {
 } from "./crypto.js";
 import { FileShare, type FileEntry } from "./files.js";
 import { decide } from "./keyplan.js";
-import { Latest, decideIncoming, keyCandidates, nextTs, type PendingText } from "./races.js";
+import { Latest, OfferGate, OfferQueue, decideIncoming, keyCandidates, nextTs, pendingFor, type PendingText } from "./races.js";
 import { Socket } from "./socket.js";
 import { debounce, formatCode, formatCountdown, promptBox, setLock, setStatus, setText } from "./ui.js";
 
 const CODE_TTL_MS = 5 * 60 * 1000;
 const RID_PATTERN = /^[A-Za-z0-9_-]{22}$/;
 const REQUEST_TTL_MS = 2 * 60 * 1000;
+const OFFER_WAIT_MS = 20 * 1000; // requester: time a grant gets before the next offer is tried
 const MAX_TEXT_BYTES = 64 * 1024;
 
 function el<T extends HTMLElement>(id: string): T | null {
@@ -110,10 +111,18 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
   let roomKey: CryptoKey | null = null;
   let peersKnown = false; // first peers message after the current hello
   let keyReady = false; // false while the stored key for this rid is loading
-  // offerer/offerPub are set once, by the first key-offer
-  let requesting: { req: KeyRequest; timer: number; offerer: string; offerPub: string } | null = null;
-  // holder side: one-time pair and commitment per requester, until its reveal
-  const offers = new Map<string, { mine: KeyRequest; commit: string; timer: number }>();
+  // offerer/offerPub name the offer being tried; others wait in the queue
+  let requesting: {
+    req: KeyRequest;
+    timer: number;
+    offerer: string;
+    offerPub: string;
+    queue: OfferQueue;
+    advance: number | undefined;
+  } | null = null;
+  // holder side: one outstanding offer at a time
+  const gate = new OfferGate(Date.now);
+  let offer: { from: string; mine: KeyRequest; commit: string } | null = null;
   let lastTs = 0; // newest text timestamp accepted in this room
   let confirming = false; // a grant was opened and awaits the user's check
   let incoming: string | null = null; // latest ciphertext seen, kept until a key arrives
@@ -196,6 +205,8 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
       } else if (m.type === "hello") {
         rid = m.data;
         peersKnown = false;
+        // text typed in another room must never go to this one
+        pending = pendingFor(pending, m.data);
         // a ciphertext from the previous room must never meet this room's key
         incoming = null;
         share.setRid(rid);
@@ -210,6 +221,12 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
         refreshStatus(true);
       } else if (m.type === "pair-code") {
         void showCode(m.data);
+      } else if (m.type === "pair-error") {
+        stopCountdown();
+        if (!panel!.hidden) {
+          codeEl!.textContent = m.data;
+          timerEl!.textContent = "";
+        }
       }
     },
   });
@@ -223,7 +240,10 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
   }
 
   function clearRequest(): void {
-    if (requesting) window.clearTimeout(requesting.timer);
+    if (requesting) {
+      window.clearTimeout(requesting.timer);
+      window.clearTimeout(requesting.advance);
+    }
     requesting = null;
     confirming = false;
     waiting!.hidden = true;
@@ -233,8 +253,8 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
       b.box.remove();
     });
     approvalBoxes.clear();
-    offers.forEach((o) => window.clearTimeout(o.timer));
-    offers.clear();
+    offer = null;
+    gate.reset();
   }
 
   async function showIncoming(): Promise<void> {
@@ -320,7 +340,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
       requesting = null;
       void seekKey();
     }, REQUEST_TTL_MS);
-    requesting = { req, timer, offerer: "", offerPub: "" };
+    requesting = { req, timer, offerer: "", offerPub: "", queue: new OfferQueue(5), advance: undefined };
     waiting!.hidden = false;
     waiting!.textContent = "Waiting for approval. Approve this device on one that is already in.";
     socket.send({ type: "key-request", from: "", data: commit });
@@ -347,7 +367,9 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
     approvalBoxes.delete(from);
   }
 
-  // holder: answer every request at once with a fresh one-time key
+  // holder: answer one request at a time. While an offer is outstanding,
+  // further requests are ignored, so a hostile server cannot collect many
+  // offers and look for one whose code matches.
   async function onKeyRequest(from: string, commit: string): Promise<void> {
     if (!roomKey || !from) return;
     const my = epoch;
@@ -356,57 +378,79 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
     } catch {
       return;
     }
+    if (!gate.tryStart(from)) return;
     let mine: KeyRequest;
     try {
       mine = await makeRequest();
     } catch {
+      gate.deny();
       return;
     }
     if (my !== epoch || !roomKey) return;
-    const old = offers.get(from);
-    if (old) window.clearTimeout(old.timer);
     dropBox(from);
-    const timer = window.setTimeout(() => {
-      if (offers.get(from)?.timer === timer) offers.delete(from);
-    }, REQUEST_TTL_MS);
-    offers.set(from, { mine, commit, timer });
+    offer = { from, mine, commit };
     socket.send({ type: "key-offer", from: "", to: from, data: mine.pub });
   }
 
-  // requester: the first offer wins; reveal our key only to that device
+  // requester: tries one offer at a time; the others wait in a short queue
   async function onKeyOffer(from: string, pubA: string): Promise<void> {
-    if (roomKey || !requesting || requesting.offerer || !from) return;
+    if (roomKey || !requesting || !from) return;
     const cur = requesting;
-    cur.offerer = from;
+    try {
+      if (b64uDecode(pubA).length !== 65) return;
+    } catch {
+      return;
+    }
+    if (!cur.queue.push(from, pubA)) return;
+    if (!cur.offerer) await tryNextOffer(cur);
+  }
+
+  // reveals our key to the next queued offerer and shows its code
+  async function tryNextOffer(cur: NonNullable<typeof requesting>): Promise<void> {
+    const o = cur.queue.next();
+    if (!o) {
+      waiting!.textContent = "Waiting for approval. Approve this device on one that is already in.";
+      return;
+    }
+    cur.offerer = o.from;
+    cur.offerPub = "";
     const my = epoch;
     let code: string;
     try {
-      if (b64uDecode(pubA).length !== 65) throw new Error("bad key");
-      code = await confirmCode(pubA, cur.req.pub);
+      code = await confirmCode(o.pub, cur.req.pub);
     } catch {
       cur.offerer = "";
+      await tryNextOffer(cur);
       return;
     }
-    if (my !== epoch || roomKey || requesting !== cur) return;
-    cur.offerPub = pubA;
+    if (my !== epoch || roomKey || requesting !== cur || confirming) return;
+    cur.offerPub = o.pub;
     waiting!.hidden = false;
     waiting!.textContent = `Waiting for approval - code ${code}`;
-    socket.send({ type: "key-reveal", from: "", to: from, data: cur.req.pub });
+    socket.send({ type: "key-reveal", from: "", to: o.from, data: cur.req.pub });
+    window.clearTimeout(cur.advance);
+    cur.advance = window.setTimeout(() => {
+      if (requesting !== cur || confirming || roomKey) return;
+      cur.offerer = "";
+      cur.offerPub = "";
+      void tryNextOffer(cur);
+    }, OFFER_WAIT_MS);
   }
 
   // holder: check the reveal against the commitment, then ask the user
   async function onKeyReveal(from: string, pubR: string): Promise<void> {
-    const o = offers.get(from);
-    if (!roomKey || !o) return;
-    offers.delete(from);
-    window.clearTimeout(o.timer);
+    const o = offer;
+    if (!roomKey || !o || o.from !== from || !gate.reveal(from)) return;
     const my = epoch;
     let code: string;
     try {
-      if (b64uDecode(pubR).length !== 65) return;
-      if (!(await checkCommitment(pubR, o.commit))) return;
+      if (b64uDecode(pubR).length !== 65 || !(await checkCommitment(pubR, o.commit))) {
+        gate.deny();
+        return;
+      }
       code = await confirmCode(o.mine.pub, pubR);
     } catch {
+      gate.deny();
       return;
     }
     if (my !== epoch || !roomKey) return;
@@ -426,14 +470,25 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
           try {
             const g = await makeGrant(key, rid, pubR, o.mine);
             socket.send({ type: "key-grant", from: "", to: from, data: g.data });
+            gate.approve();
           } catch {
+            gate.deny();
             say("could not approve that device");
           }
         },
       ],
-      ["Deny", done],
+      [
+        "Deny",
+        () => {
+          done();
+          gate.deny();
+        },
+      ],
     ]);
-    const timer = window.setTimeout(done, REQUEST_TTL_MS);
+    const timer = window.setTimeout(() => {
+      done();
+      gate.deny();
+    }, REQUEST_TTL_MS);
     approvalBoxes.set(from, { box, timer });
     approvals!.append(box);
   }
@@ -454,8 +509,10 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
       confirming = true;
       owned = true;
       window.clearTimeout(cur.timer);
+      window.clearTimeout(cur.advance);
       const retry = () => {
         confirming = false;
+        window.clearTimeout(cur.advance);
         requesting = null;
         waiting!.hidden = true;
         waiting!.replaceChildren();
@@ -587,11 +644,11 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
 
   // sends the newest unsent edit; keeps it when the socket or key is not ready
   async function flushPending(): Promise<void> {
-    const p = pending;
     const key = roomKey;
+    const forRid = rid;
+    const p = pendingFor(pending, forRid);
     if (!p || !key || !keyReady) return;
     const my = epoch;
-    const forRid = rid;
     let data: string;
     try {
       data = await encrypt(key, forRid, p.text, p.ts);
@@ -616,7 +673,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
       return;
     }
     say("");
-    pending = { text: clip.value, ts: nextTs(Date.now(), Math.max(lastTs, pending ? pending.ts : 0)) };
+    pending = { rid, text: clip.value, ts: nextTs(Date.now(), Math.max(lastTs, pending ? pending.ts : 0)) };
     sendText();
   };
   clip.addEventListener("input", onInput);

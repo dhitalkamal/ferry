@@ -60,11 +60,6 @@ export async function decrypt(key, rid, data) {
     }
     return { t: m.t, ts: m.ts };
 }
-// A text is taken only when newer than the newest one taken so far, so an
-// old ciphertext cannot be replayed over newer text.
-export function acceptText(lastTs, ts) {
-    return ts > lastTs;
-}
 // Raw bytes: iv(12) || ciphertext, for file bodies. aad binds the purpose.
 export async function encryptBytes(key, aad, plain) {
     const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));

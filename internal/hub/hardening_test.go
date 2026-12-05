@@ -160,7 +160,7 @@ func TestCodeCheckRequiresSameOrigin(t *testing.T) {
 	}
 }
 
-func TestSixthPairCreateInAMinuteGetsNoCode(t *testing.T) {
+func TestSixthPairCreateInAMinuteGetsPairError(t *testing.T) {
 	e := newEnv(t)
 	a := e.dial("ip:203.0.113.7")
 	for i := 0; i < pair.MaxCreatesPerMinute; i++ {
@@ -168,16 +168,8 @@ func TestSixthPairCreateInAMinuteGetsNoCode(t *testing.T) {
 		a.nextOfType(t, "pair-code")
 	}
 	a.send(t, Message{Type: "pair-create"})
-	// the next text from another client shows nothing came in between
-	b := e.dial("ip:203.0.113.7")
-	b.send(t, Message{Type: "text", Data: "marker"})
-	for {
-		m := a.next(t)
-		if m.Type == "pair-code" {
-			t.Fatal("6th pair-create got a code")
-		}
-		if m.Type == "text" {
-			break
-		}
+	m := a.nextOfType(t, "pair-error")
+	if m.Data != "too many codes, wait a minute" {
+		t.Errorf("pair-error data = %q", m.Data)
 	}
 }

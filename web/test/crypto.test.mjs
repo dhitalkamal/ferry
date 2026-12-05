@@ -1,7 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  acceptText,
   b64uDecode,
   checkCommitment,
   commitment,
@@ -131,14 +130,10 @@ test("a tampered box fails to open", async () => {
   await assert.rejects(openGrant(R, RID, A.pub, bad));
 });
 
-test("text carries a timestamp and an older one is not accepted", async () => {
+test("text carries a timestamp", async () => {
   const key = await generateRoomKey();
   const m = await decrypt(key, RID, await encrypt(key, RID, "new", 2000));
   assert.deepEqual(m, { t: "new", ts: 2000 });
-  assert.equal(acceptText(0, 2000), true);
-  assert.equal(acceptText(2000, 1000), false);
-  assert.equal(acceptText(2000, 2000), false);
-  assert.equal(acceptText(2000, 2001), true);
 });
 
 test("encryptBytes/decryptBytes round trip for random bytes incl. empty", async () => {
