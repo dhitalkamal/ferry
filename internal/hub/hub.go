@@ -5,15 +5,21 @@ package hub
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/coder/websocket"
+
+	"wifi-clip/internal/pair"
 )
 
 const (
@@ -36,6 +42,7 @@ type client struct {
 }
 
 type room struct {
+	ipKey   string // set for network rooms only; never sent to clients
 	clients map[string]*client
 	latest  []byte // last "text" message, replayed to joiners
 }
@@ -45,13 +52,33 @@ type Hub struct {
 	// PingInterval is how often idle connections are pinged.
 	PingInterval time.Duration
 
-	mu    sync.Mutex
-	rooms map[string]*room
+	// Pairs holds the pairing codes.
+	Pairs *pair.Store
+
+	mu      sync.Mutex
+	rooms   map[string]*room  // rid -> room
+	ipRooms map[string]string // ipKey -> rid
 }
 
 // New returns an empty hub.
 func New() *Hub {
-	return &Hub{PingInterval: 30 * time.Second, rooms: map[string]*room{}}
+	return &Hub{
+		PingInterval: 30 * time.Second,
+		Pairs:        pair.New(time.Now),
+		rooms:        map[string]*room{},
+		ipRooms:      map[string]string{},
+	}
+}
+
+var ridPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{22}$`)
+
+// newRID returns an unguessable room id: 16 random bytes, base64url.
+func newRID() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("random room id: %w", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
 }
 
 func newID() (string, error) {
@@ -88,16 +115,37 @@ func (rm *room) broadcastPeers() {
 	}
 }
 
-func (h *Hub) join(key string, c *client) {
+// join adds c to the room rid, creating it if needed.
+func (h *Hub) join(rid string, c *client) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	rm := h.rooms[key]
+	h.joinLocked(rid, "", c)
+}
+
+// joinNetwork adds c to the room of its network and returns the room id.
+func (h *Hub) joinNetwork(ipKey string, c *client) (string, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	rid, ok := h.ipRooms[ipKey]
+	if !ok {
+		var err error
+		if rid, err = newRID(); err != nil {
+			return "", err
+		}
+		h.ipRooms[ipKey] = rid
+	}
+	h.joinLocked(rid, ipKey, c)
+	return rid, nil
+}
+
+func (h *Hub) joinLocked(rid, ipKey string, c *client) {
+	rm := h.rooms[rid]
 	if rm == nil {
-		rm = &room{clients: map[string]*client{}}
-		h.rooms[key] = rm
+		rm = &room{ipKey: ipKey, clients: map[string]*client{}}
+		h.rooms[rid] = rm
 	}
 	rm.clients[c.id] = c
-	c.enqueue(encode(Message{Type: "hello", From: c.id}))
+	c.enqueue(encode(Message{Type: "hello", From: c.id, Data: rid}))
 	if rm.latest != nil {
 		c.enqueue(rm.latest)
 	}
@@ -114,6 +162,9 @@ func (h *Hub) leave(key string, c *client) {
 	delete(rm.clients, c.id)
 	if len(rm.clients) == 0 {
 		delete(h.rooms, key)
+		if rm.ipKey != "" && h.ipRooms[rm.ipKey] == key {
+			delete(h.ipRooms, rm.ipKey)
+		}
 		return
 	}
 	rm.broadcastPeers()
@@ -121,7 +172,19 @@ func (h *Hub) leave(key string, c *client) {
 
 func (h *Hub) relay(key string, from *client, raw []byte) {
 	var m Message
-	if err := json.Unmarshal(raw, &m); err != nil || m.Type != "text" {
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return
+	}
+	if m.Type == "pair-create" {
+		// the code goes to the sender only
+		code, err := h.Pairs.Create(key)
+		if err != nil {
+			return
+		}
+		from.enqueue(encode(Message{Type: "pair-code", Data: code}))
+		return
+	}
+	if m.Type != "text" {
 		return
 	}
 	m.From = from.id
@@ -147,19 +210,73 @@ func (h *Hub) RoomCount() int {
 	return len(h.rooms)
 }
 
-// Handler returns the /ws handler. keyOf maps a request to its room key.
+// Handler returns the /ws handler. keyOf maps a request to its network key
+// (also used to rate limit code lookups); the key never leaves the server.
 func (h *Hub) Handler(keyOf func(*http.Request) string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		netKey := keyOf(r)
+		rid, status := h.resolve(r, netKey)
+		if status == http.StatusNoContent {
+			w.WriteHeader(status)
+			return
+		}
+		if status != 0 {
+			http.Error(w, http.StatusText(status), status)
+			return
+		}
 		// the default origin check stays on: same-origin only
 		conn, err := websocket.Accept(w, r, nil)
 		if err != nil {
 			return
 		}
-		h.serve(r.Context(), conn, keyOf(r))
+		h.serve(r.Context(), conn, rid, netKey)
 	})
 }
 
-func (h *Hub) serve(parent context.Context, conn *websocket.Conn, key string) {
+// resolve validates the query before the upgrade. It returns the rid to join,
+// or "" for the network room, or an HTTP status to reject with.
+func (h *Hub) resolve(r *http.Request, netKey string) (string, int) {
+	q := r.URL.Query()
+	rooms, codes := q["room"], q["code"]
+	if len(rooms) > 1 || len(codes) > 1 || (len(rooms) > 0 && len(codes) > 0) {
+		return "", http.StatusBadRequest
+	}
+	if len(rooms) == 1 {
+		if !ridPattern.MatchString(rooms[0]) {
+			return "", http.StatusBadRequest
+		}
+		return rooms[0], 0
+	}
+	if len(codes) == 1 && !isUpgrade(r) {
+		// lets the page learn why a code was refused: browsers hide the
+		// status of a failed WebSocket handshake. Does not consume the code.
+		switch err := h.Pairs.Check(netKey, codes[0]); {
+		case errors.Is(err, pair.ErrRateLimited):
+			return "", http.StatusTooManyRequests
+		case err != nil:
+			return "", http.StatusNotFound
+		}
+		return "", http.StatusNoContent
+	}
+	if len(codes) == 1 {
+		rid, err := h.Pairs.Lookup(netKey, codes[0])
+		switch {
+		case errors.Is(err, pair.ErrRateLimited):
+			return "", http.StatusTooManyRequests
+		case err != nil:
+			return "", http.StatusNotFound
+		}
+		return rid, 0
+	}
+	return "", 0
+}
+
+func isUpgrade(r *http.Request) bool {
+	return strings.EqualFold(r.Header.Get("Upgrade"), "websocket")
+}
+
+// serve runs one connection. An empty rid means the network room of netKey.
+func (h *Hub) serve(parent context.Context, conn *websocket.Conn, rid, netKey string) {
 	id, err := newID()
 	if err != nil {
 		conn.Close(websocket.StatusInternalError, "internal error")
@@ -181,15 +298,25 @@ func (h *Hub) serve(parent context.Context, conn *websocket.Conn, key string) {
 		h.pingLoop(ctx, conn, c)
 	}()
 
-	h.join(key, c)
+	if rid == "" {
+		rid, err = h.joinNetwork(netKey, c)
+		if err != nil {
+			cancel()
+			conn.Close(websocket.StatusInternalError, "internal error")
+			wg.Wait()
+			return
+		}
+	} else {
+		h.join(rid, c)
+	}
 	for {
 		_, raw, err := conn.Read(ctx)
 		if err != nil {
 			break
 		}
-		h.relay(key, c, raw)
+		h.relay(rid, c, raw)
 	}
-	h.leave(key, c)
+	h.leave(rid, c)
 	cancel()
 	// Read already sent the close frame for a too-big message; CloseNow is a
 	// no-op after that and frees the socket otherwise.

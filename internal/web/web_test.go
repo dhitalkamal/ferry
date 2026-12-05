@@ -83,3 +83,13 @@ func TestNoDirectoryListing(t *testing.T) {
 		}
 	}
 }
+
+func TestVendoredQRServed(t *testing.T) {
+	resp, body := get(t, "/vendor/qrcode.js")
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if !strings.Contains(body, "Kazuhiko Arase") || !strings.Contains(body, "MIT license") {
+		t.Error("vendored QR encoder lost its license header")
+	}
+}

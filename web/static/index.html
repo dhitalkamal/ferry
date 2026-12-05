@@ -11,7 +11,24 @@
     <h1>wifi-clip</h1>
     <textarea id="clip" placeholder="Type or paste here; devices on your network see it" autofocus></textarea>
     <p id="status" role="status">connecting...</p>
+    <div class="actions">
+      <button id="link-btn" type="button">Link a device</button>
+      <button id="leave-btn" type="button" hidden>Leave</button>
+      <form id="code-form">
+        <label for="code-input">Enter code</label>
+        <input id="code-input" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="12" placeholder="ABCD-2345">
+        <button type="submit">Join</button>
+      </form>
+    </div>
+    <p id="notice" role="alert"></p>
+    <section id="link-panel" hidden>
+      <p class="code" id="link-code" aria-live="polite"></p>
+      <p class="timer">expires in <span id="link-timer"></span></p>
+      <canvas id="link-qr" width="1" height="1" aria-label="QR code with the room link"></canvas>
+      <p class="hint">Type the code on another device, or scan the QR code.</p>
+    </section>
   </main>
+  <script src="/vendor/qrcode.js"></script>
   <script type="module" src="/js/main.js"></script>
 </body>
 </html>

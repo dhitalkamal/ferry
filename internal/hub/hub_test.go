@@ -34,8 +34,9 @@ func newEnv(t *testing.T) *env {
 }
 
 type conn struct {
-	c  *websocket.Conn
-	id string
+	c   *websocket.Conn
+	id  string
+	rid string
 }
 
 // dial connects and consumes the hello message.
@@ -57,6 +58,7 @@ func (e *env) dial(room string) *conn {
 		e.t.Fatalf("first message = %+v, want hello", m)
 	}
 	cn.id = m.From
+	cn.rid = m.Data
 	return cn
 }
 
@@ -158,7 +160,7 @@ func TestLateJoinerGetsLatestText(t *testing.T) {
 	deadline := time.Now().Add(wait)
 	for {
 		e.hub.mu.Lock()
-		rm := e.hub.rooms["r1"]
+		rm := e.hub.rooms[a.rid]
 		ok := rm != nil && strings.Contains(string(rm.latest), "two")
 		e.hub.mu.Unlock()
 		if ok {

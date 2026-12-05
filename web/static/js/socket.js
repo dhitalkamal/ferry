@@ -1,16 +1,20 @@
 const MAX_DELAY_MS = 10000;
 // Connects to /ws and reconnects with backoff 1s, 2s, 4s, up to 10s.
+// `query` is the part after "?" (empty for the network room).
 export class Socket {
     events;
     ws = null;
     delay = 1000;
     timer;
+    query = "";
     constructor(events) {
         this.events = events;
     }
     connect() {
+        window.clearTimeout(this.timer);
         const proto = location.protocol === "https:" ? "wss:" : "ws:";
-        const ws = new WebSocket(`${proto}//${location.host}/ws`);
+        const q = this.query ? `?${this.query}` : "";
+        const ws = new WebSocket(`${proto}//${location.host}/ws${q}`);
         this.ws = ws;
         ws.onopen = () => {
             this.delay = 1000;
@@ -32,6 +36,15 @@ export class Socket {
             this.timer = window.setTimeout(() => this.connect(), this.delay);
             this.delay = Math.min(this.delay * 2, MAX_DELAY_MS);
         };
+    }
+    // Drops the current connection and connects again with the current query.
+    reconnect() {
+        const old = this.ws;
+        this.ws = null;
+        if (old)
+            old.close();
+        this.delay = 1000;
+        this.connect();
     }
     send(m) {
         if (this.ws && this.ws.readyState === WebSocket.OPEN) {
