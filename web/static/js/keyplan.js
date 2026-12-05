@@ -4,5 +4,8 @@ export function decide(s) {
         return "none";
     if (!s.keyLoaded || !s.peersKnown)
         return "wait";
-    return s.peers <= 1 ? "generate" : "request";
+    if (s.peers > 1)
+        return "request";
+    // a linked room must never get a second key; wait for a holder
+    return s.linked ? "wait" : "generate";
 }

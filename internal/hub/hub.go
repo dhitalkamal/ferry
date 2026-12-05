@@ -180,6 +180,11 @@ func (h *Hub) leave(key string, c *client) {
 	rm.broadcastPeers()
 }
 
+// directed types go to the one client named in To, never to the sender.
+func directed(t string) bool {
+	return t == "key-offer" || t == "key-reveal" || t == "key-grant"
+}
+
 func (h *Hub) relay(key string, from *client, raw []byte) {
 	var m Message
 	if err := json.Unmarshal(raw, &m); err != nil {
@@ -194,12 +199,12 @@ func (h *Hub) relay(key string, from *client, raw []byte) {
 		from.enqueue(encode(Message{Type: "pair-code", Data: code}))
 		return
 	}
-	if m.Type != "text" && m.Type != "key-request" && m.Type != "key-grant" {
+	if m.Type != "text" && m.Type != "key-request" && !directed(m.Type) {
 		return
 	}
 	m.From = from.id
 	to := m.To
-	if m.Type != "key-grant" {
+	if !directed(m.Type) {
 		m.To = ""
 	}
 	b := encode(m)
@@ -209,7 +214,7 @@ func (h *Hub) relay(key string, from *client, raw []byte) {
 	if rm == nil {
 		return
 	}
-	if m.Type == "key-grant" {
+	if directed(m.Type) {
 		// only the named client of this room; unknown ids are dropped
 		if c := rm.clients[to]; c != nil && to != from.id {
 			c.enqueue(b)

@@ -1,4 +1,4 @@
-import { decryptBytes, decryptMeta, encryptBytes, encryptMeta, fileAad, type FileMeta } from "./crypto.js";
+import { decryptBytes, decryptMeta, encryptBytes, encryptMeta, fileAad, newFid, type FileMeta } from "./crypto.js";
 
 // the server limit is 25 MiB of ciphertext, and encryption adds iv + tag
 const SEAL_OVERHEAD = 12 + 16;
@@ -179,9 +179,10 @@ export class FileShare {
     if (!key) throw new Error("waiting for the room key");
     this.els.say("");
     const name = Array.from(file.name).slice(0, MAX_NAME_CHARS).join("");
-    const meta = await encryptMeta(key, rid, { name, type: file.type, size: file.size });
+    const fid = newFid();
+    const meta = await encryptMeta(key, rid, { fid, name, type: file.type, size: file.size });
     if (meta.length > MAX_META_CHARS) throw new Error(`${file.name} has too long a name`);
-    const body = await encryptBytes(key, fileAad(rid), new Uint8Array(await file.arrayBuffer()));
+    const body = await encryptBytes(key, fileAad(rid, fid), new Uint8Array(await file.arrayBuffer()));
     if (my !== this.gen) throw new Error("room changed; upload cancelled");
 
     const bar = this.els.progress;
@@ -213,7 +214,7 @@ export class FileShare {
     try {
       const resp = await fetch(`/api/rooms/${rid}/files/${row.entry.id}`, { cache: "no-store" });
       if (!resp.ok) throw new Error(resp.status === 404 ? "the file has expired or was deleted" : "download failed");
-      const plain = await decryptBytes(key, fileAad(rid), new Uint8Array(await resp.arrayBuffer()));
+      const plain = await decryptBytes(key, fileAad(rid, row.meta.fid), new Uint8Array(await resp.arrayBuffer()));
       const url = URL.createObjectURL(new Blob([plain], { type: "application/octet-stream" }));
       const a = document.createElement("a");
       a.href = url;

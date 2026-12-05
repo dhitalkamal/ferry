@@ -110,3 +110,60 @@ func TestDataRelayedUnchanged(t *testing.T) {
 		t.Errorf("key-grant data changed")
 	}
 }
+
+func TestDirectedKeyMessagesReachOnlyTarget(t *testing.T) {
+	for _, typ := range []string{"key-offer", "key-reveal", "key-grant"} {
+		t.Run(typ, func(t *testing.T) {
+			e := newEnv(t)
+			a := e.dial("r1")
+			b := e.dial("r1")
+			c := e.dial("r1")
+			other := e.dial("r2")
+			a.send(t, Message{Type: typ, From: "spoof", To: b.id, Data: "d"})
+			m := b.nextOfType(t, typ)
+			if m.From != a.id || m.Data != "d" {
+				t.Errorf("got %+v, want from=%s data=d", m, a.id)
+			}
+			// to another room, to nobody, to self, to no one
+			a.send(t, Message{Type: typ, To: other.id, Data: "x"})
+			a.send(t, Message{Type: typ, To: "nobody", Data: "x"})
+			a.send(t, Message{Type: typ, To: a.id, Data: "x"})
+			a.send(t, Message{Type: typ, Data: "x"})
+			a.send(t, Message{Type: "text", Data: "after"})
+			for {
+				m := c.next(t)
+				if m.Type == typ {
+					t.Fatalf("bystander got %+v", m)
+				}
+				if m.Type == "text" {
+					break
+				}
+			}
+			for {
+				m := b.next(t)
+				if m.Type == typ {
+					t.Fatalf("target got extra %+v", m)
+				}
+				if m.Type == "text" {
+					break
+				}
+			}
+			other.expectNoType(t, typ)
+			a.expectNoType(t, typ)
+		})
+	}
+}
+
+func TestOfferAndRevealNotReplayed(t *testing.T) {
+	e := newEnv(t)
+	a := e.dial("r1")
+	b := e.dial("r1")
+	a.send(t, Message{Type: "key-offer", To: b.id, Data: "pub"})
+	b.nextOfType(t, "key-offer")
+	a.send(t, Message{Type: "key-reveal", To: b.id, Data: "pub"})
+	b.nextOfType(t, "key-reveal")
+	late := e.dial("r1")
+	late.expectNoType(t, "key-offer")
+	late.expectNoType(t, "key-reveal")
+	late.expectNoType(t, "text")
+}

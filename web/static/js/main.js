@@ -1,4 +1,4 @@
-import { b64uDecode, confirmCode, decrypt, encrypt, exportRoomKey, generateRoomKey, importRoomKey, makeGrant, makeRequest, openGrant, } from "./crypto.js";
+import { acceptText, b64uDecode, checkCommitment, commitment, confirmCode, decrypt, encrypt, exportRoomKey, generateRoomKey, importRoomKey, makeGrant, makeRequest, openGrant, } from "./crypto.js";
 import { FileShare } from "./files.js";
 import { decide } from "./keyplan.js";
 import { Socket } from "./socket.js";
@@ -92,7 +92,11 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
     let roomKey = null;
     let peersKnown = false; // first peers message after the current hello
     let keyReady = false; // false while the stored key for this rid is loading
+    // offerer/offerPub are set once, by the first key-offer
     let requesting = null;
+    // holder side: one-time pair and commitment per requester, until its reveal
+    const offers = new Map();
+    let lastTs = 0; // newest text timestamp accepted in this room
     let confirming = false; // a grant was opened and awaits the user's check
     let incoming = null; // latest ciphertext seen, kept until a key arrives
     let epoch = 0; // bumped on every hello so stale async work is dropped
@@ -169,8 +173,14 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
             else if (m.type === "key-request") {
                 void onKeyRequest(m.from, m.data);
             }
+            else if (m.type === "key-offer") {
+                void onKeyOffer(m.from, m.data);
+            }
+            else if (m.type === "key-reveal") {
+                void onKeyReveal(m.from, m.data);
+            }
             else if (m.type === "key-grant") {
-                void onKeyGrant(m.data);
+                void onKeyGrant(m.from, m.data);
             }
             else if (m.type === "hello") {
                 rid = m.data;
@@ -206,12 +216,18 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
         waiting.replaceChildren();
         approvalBoxes.forEach((b) => b.remove());
         approvalBoxes.clear();
+        offers.forEach((o) => window.clearTimeout(o.timer));
+        offers.clear();
     }
     async function showIncoming() {
         if (incoming === null || !roomKey)
             return;
         try {
-            setText(clip, await decrypt(roomKey, rid, incoming));
+            const msg = await decrypt(roomKey, rid, incoming);
+            if (!acceptText(lastTs, msg.ts))
+                return;
+            lastTs = msg.ts;
+            setText(clip, msg.t);
         }
         catch {
             say("could not decrypt a message from another device");
@@ -221,6 +237,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
     async function loadKey(forRid) {
         const my = ++epoch;
         keyReady = false;
+        lastTs = 0;
         clearRequest();
         applyKey(null);
         let raw = storedKey(forRid);
@@ -256,9 +273,16 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
     async function seekKey() {
         if (confirming)
             return;
-        const plan = decide({ hasKey: roomKey !== null, keyLoaded: keyReady, peersKnown, peers, requesting: requesting !== null });
-        if (plan === "wait" || plan === "none")
+        const plan = decide({ hasKey: roomKey !== null, keyLoaded: keyReady, peersKnown, peers, requesting: requesting !== null, linked });
+        if (plan === "none")
             return;
+        if (plan === "wait") {
+            if (keyReady && peersKnown && linked && roomKey === null) {
+                waiting.hidden = false;
+                waiting.textContent = "Waiting for a device that has the key. Open this room on one of your devices, or scan its QR link.";
+            }
+            return;
+        }
         const my = epoch;
         if (plan === "generate") {
             const key = await generateRoomKey();
@@ -268,6 +292,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
             return;
         }
         const req = await makeRequest();
+        const commit = await commitment(req.pub);
         if (my !== epoch || roomKey || requesting)
             return;
         const timer = window.setTimeout(() => {
@@ -275,10 +300,10 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
             requesting = null;
             void seekKey();
         }, REQUEST_TTL_MS);
-        requesting = { req, timer };
+        requesting = { req, timer, offerer: "", offerPub: "" };
         waiting.hidden = false;
         waiting.textContent = "Waiting for approval. Approve this device on one that is already in.";
-        socket.send({ type: "key-request", from: "", data: req.pub });
+        socket.send({ type: "key-request", from: "", data: commit });
     }
     async function adopt(key) {
         const raw = await exportRoomKey(key);
@@ -287,17 +312,75 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
         applyKey(key);
         await showIncoming();
     }
-    async function onKeyRequest(from, pub) {
+    // holder: answer every request at once with a fresh one-time key
+    async function onKeyRequest(from, commit) {
         if (!roomKey || !from)
             return;
         const my = epoch;
+        try {
+            if (b64uDecode(commit).length !== 32)
+                return;
+        }
+        catch {
+            return;
+        }
         let mine;
+        try {
+            mine = await makeRequest();
+        }
+        catch {
+            return;
+        }
+        if (my !== epoch || !roomKey)
+            return;
+        const old = offers.get(from);
+        if (old)
+            window.clearTimeout(old.timer);
+        approvalBoxes.get(from)?.remove();
+        approvalBoxes.delete(from);
+        const timer = window.setTimeout(() => offers.delete(from), REQUEST_TTL_MS);
+        offers.set(from, { mine, commit, timer });
+        socket.send({ type: "key-offer", from: "", to: from, data: mine.pub });
+    }
+    // requester: the first offer wins; reveal our key only to that device
+    async function onKeyOffer(from, pubA) {
+        if (roomKey || !requesting || requesting.offerer || !from)
+            return;
+        const cur = requesting;
+        cur.offerer = from;
+        const my = epoch;
         let code;
         try {
-            if (b64uDecode(pub).length !== 65)
+            if (b64uDecode(pubA).length !== 65)
+                throw new Error("bad key");
+            code = await confirmCode(pubA, cur.req.pub);
+        }
+        catch {
+            cur.offerer = "";
+            return;
+        }
+        if (my !== epoch || roomKey || requesting !== cur)
+            return;
+        cur.offerPub = pubA;
+        waiting.hidden = false;
+        waiting.textContent = `Waiting for approval - code ${code}`;
+        socket.send({ type: "key-reveal", from: "", to: from, data: cur.req.pub });
+    }
+    // holder: check the reveal against the commitment, then ask the user
+    async function onKeyReveal(from, pubR) {
+        const o = offers.get(from);
+        if (!roomKey || !o)
+            return;
+        offers.delete(from);
+        window.clearTimeout(o.timer);
+        const my = epoch;
+        let code;
+        try {
+            if (b64uDecode(pubR).length !== 65)
                 return;
-            mine = await makeRequest();
-            code = await confirmCode(mine.pub, pub);
+            if (!(await checkCommitment(pubR, o.commit)))
+                return;
+            code = await confirmCode(o.mine.pub, pubR);
         }
         catch {
             return;
@@ -317,7 +400,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
                 async () => {
                     done();
                     try {
-                        const g = await makeGrant(key, rid, pub, mine);
+                        const g = await makeGrant(key, rid, pubR, o.mine);
                         socket.send({ type: "key-grant", from: "", to: from, data: g.data });
                     }
                     catch {
@@ -331,22 +414,23 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
         approvalBoxes.set(from, box);
         approvals.append(box);
     }
-    // the first grant wins; the user compares the code before the key is kept
-    async function onKeyGrant(data) {
-        if (roomKey || !requesting || confirming)
+    // only the device we revealed to may grant; the user compares the code
+    async function onKeyGrant(from, data) {
+        if (roomKey || !requesting || confirming || !requesting.offerPub || from !== requesting.offerer)
             return;
         const my = epoch;
+        const cur = requesting;
         let opened;
         try {
-            opened = await openGrant(requesting.req, rid, data);
+            opened = await openGrant(cur.req, rid, cur.offerPub, data);
         }
         catch {
             return;
         }
-        if (my !== epoch || roomKey || confirming)
+        if (my !== epoch || roomKey || confirming || requesting !== cur)
             return;
         confirming = true;
-        window.clearTimeout(requesting.timer);
+        window.clearTimeout(cur.timer);
         const retry = () => {
             confirming = false;
             requesting = null;
@@ -354,7 +438,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
             void seekKey();
         };
         waiting.hidden = false;
-        waiting.replaceChildren(promptBox(`Waiting for approval - code ${opened.code}. Same code on the other screen?`, [
+        waiting.replaceChildren(promptBox(`Same code on the other screen? ${opened.code}`, [
             ["Yes, join", () => void adopt(opened.key)],
             ["No", retry],
         ]));
@@ -399,6 +483,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
         clearRequest();
         applyKey(null);
         incoming = null;
+        lastTs = 0;
         setText(clip, "");
         history.replaceState(null, "", location.pathname + location.search);
         linked = false;
@@ -458,7 +543,9 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
             return;
         }
         say("");
-        socket.send({ type: "text", from: "", data: await encrypt(roomKey, rid, clip.value) });
+        const ts = Math.max(Date.now(), lastTs + 1);
+        lastTs = ts;
+        socket.send({ type: "text", from: "", data: await encrypt(roomKey, rid, clip.value, ts) });
     }, 300);
     clip.addEventListener("input", sendText);
     socket.connect();

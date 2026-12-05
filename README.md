@@ -63,14 +63,17 @@ What the server cannot see:
 How keys travel:
 
 - The first device in a room makes a 256-bit AES-GCM key in the browser.
-- A new device asks for it. The approving device wraps the key with a one-time ECDH secret, so the server only relays a locked box.
-- Both screens show the same 4-digit confirm code. If a malicious server swapped the keys in the middle, the codes would differ (a swap slips through about 1 time in 10,000). Compare them before you press "Yes, join".
+- A new device asks for it with commit-then-reveal. It sends only a hash (a commitment) of a one-time public key. Each device that has the key answers at once with its own fresh one-time public key. The new device takes the first answer, then reveals its key to that device only.
+- The approving device checks the revealed key against the hash and drops it if it does not match. Both screens then show a 4-digit confirm code made from both keys. The approver can press "Approve" and the key travels as a locked box that only the new device can open. The new device accepts it only from the device it revealed to.
+- Why the order matters: a server in the middle must fix the key it shows the approver before it sees the approver's key, and must answer before it learns the new device's key. It cannot try many key pairs until the codes match. Each attempt succeeds about 1 time in 10,000. Compare the codes before you press "Yes, join".
+- A device that joined a room by code or link, and has no key, never makes a new key. It waits for a device that has one, so a room cannot split into two keys.
+- Each file has a random id inside its encrypted metadata, and the file body is bound to it, so one file's metadata cannot be paired with another file's body. Each text carries a timestamp, and a device ignores a text older than the newest one it took, so an old message cannot be replayed over a newer one during a session.
 - A QR link puts the key after the `#`. Browsers never send that part to the server.
 
 Known limits:
 
 - Rooms are grouped by public IP (IPv6 by /64). Behind CGNAT or a shared office network, strangers land in one network room. They can see the room id and fetch ciphertext, but they need your approval to get the key.
 - Anyone who has a room link (QR or copied URL) has the key. Share it like a password.
-- The 4-digit confirm code is short. It stops casual interference, not an attacker who can try many times.
+- The 4-digit confirm code is short. A malicious server gets one guess per join attempt, about 1 in 10,000, and you may see a failed join. A server can also replay an old text after you reload the page, because the newest-timestamp check lives in memory.
 - State is in memory. A restart forgets rooms, codes and the file list, and clears uploaded files. Browsers keep their keys in `localStorage`.
 - Files expire after 24 hours. Limits: 25 MiB per file, 20 files and 100 MiB per room. Text is capped at 64 KiB.

@@ -92,13 +92,20 @@ sequenceDiagram
   S-->>B: hello (room id), files, text (latest), peers (2)
   S-->>A: peers (2)
   Note over B: decide(): peers > 1 so request
-  Note over B: makeRequest (ECDH key pair)
-  B->>S: key-request (data = B public key)
+  Note over B: makeRequest (one-time ECDH pair pubB)
+  B->>S: key-request (data = SHA-256(pubB), a commitment)
   S-->>A: key-request (from = B's id)
-  Note over A: makeRequest, confirm code shown with Approve and Deny
-  A->>S: key-grant (to = B, data = pub + box)
+  Note over A: makeRequest (fresh pair pubA), answers without a click
+  A->>S: key-offer (to = B, data = pubA)
+  S-->>B: key-offer (only B gets it)
+  Note over B: takes the first offer only, remembers A's id
+  B->>S: key-reveal (to = A, data = pubB)
+  S-->>A: key-reveal (only A gets it)
+  Note over B: shows "Waiting for approval - code NNNN"
+  Note over A: drops it unless SHA-256(pubB) equals the commitment, then shows code NNNN with Approve and Deny
+  A->>S: key-grant (to = B, data = wrapped room key)
   S-->>B: key-grant (only B gets it)
-  Note over B: openGrant unwraps the room key, shows confirm code
+  Note over B: accepts only if from is A, openGrant unwraps the key
   Note over A,B: user checks both screens show the same 4 digits
   Note over B: "Yes, join": adopt key, save, decrypt latest text
 ```
@@ -118,7 +125,7 @@ sequenceDiagram
   C->>S: WebSocket /ws?code=CODE (uses the code up)
   Note over S: pair.Lookup gives the room id, join that room
   S-->>C: hello (room id), files, peers
-  Note over C: no key yet, so the key-request flow from (b) runs
+  Note over C: no key yet, so the key-request flow from (b) runs, or it waits if nobody has the key
   Note over C: QR path instead: scan opens /#room=RID&k=KEY
   C->>S: WebSocket /ws?room=RID
   Note over C: key read from the URL fragment, never sent to the server
@@ -171,7 +178,7 @@ sequenceDiagram
 | 5 | [internal/pair/pair_test.go](../internal/pair/pair_test.go) | A fake clock that you move by hand. | hand-written fakes |
 | 6 | [internal/hub/hub.go](../internal/hub/hub.go) | `serve`: one read loop plus two helper goroutines per client. `enqueue` never blocks. | goroutines, channels, `select`, `sync.WaitGroup`, `sync.Mutex`, `context` cancellation, `websocket.Accept` |
 | 7 | [internal/hub/hub_test.go](../internal/hub/hub_test.go) | Real WebSocket clients against `httptest.Server`. Tests that no goroutines leak. | `httptest`, `-race` |
-| 8 | [internal/hub/keys_test.go](../internal/hub/keys_test.go) and [pairing_test.go](../internal/hub/pairing_test.go) | The rules for key-grant and codes, written as tests. | test helpers |
+| 8 | [internal/hub/keys_test.go](../internal/hub/keys_test.go) and [pairing_test.go](../internal/hub/pairing_test.go) | The rules for key-offer, key-reveal, key-grant and codes, written as tests. | test helpers |
 | 9 | [internal/files/files.go](../internal/files/files.go) | `upload`: size limits, temp file, rename. `guard`: checks before any disk access. | `http.MaxBytesReader`, `os.CreateTemp`, `os.Rename`, `regexp`, `PathValue`, struct tags and `encoding/json`, callbacks (`OnEvent`) |
 | 10 | [internal/files/files_test.go](../internal/files/files_test.go) | Limits, expiry and bad ids. | `t.TempDir`, `httptest.NewServer` |
 | 11 | [internal/web/web.go](../internal/web/web.go) and [web/embed.go](../web/embed.go) | How the page ends up inside the binary. | `embed`, `io/fs`, `http.FileServer` |
@@ -187,9 +194,11 @@ All WebSocket messages are JSON: `{type, from, data, to?}`. The hub only reads `
 | `hello` | server to client | The joining client only | Room id. `from` is the client's own id. |
 | `files` | server to client | The joining client only | JSON list of file entries (`id`, `meta`, `size`, `expires`). |
 | `peers` | server to client | Everyone in the room, on each join or leave | Number of devices, as text. |
-| `text` | client to server to clients | Everyone in the room except the sender. The latest one is replayed to joiners. | Ciphertext (base64url of iv + AES-GCM). |
-| `key-request` | client to server to clients | Everyone in the room except the sender. Not replayed. | The requester's public ECDH key (base64url). |
-| `key-grant` | client to server to one client | Only the client named in `to` (same room, not the sender) | JSON `{pub, box}`: approver's public key and the wrapped room key. |
+| `text` | client to server to clients | Everyone in the room except the sender. The latest one is replayed to joiners. | Ciphertext (base64url of iv + AES-GCM) of JSON `{t, ts}`. Devices ignore a `ts` older than the newest one taken. |
+| `key-request` | client to server to clients | Everyone in the room except the sender. Not replayed. | Commitment: base64url of SHA-256 of the requester's one-time public key. |
+| `key-offer` | client to server to one client | Only the client named in `to` (same room, not the sender). Not replayed. | The offerer's fresh one-time public ECDH key (base64url). |
+| `key-reveal` | client to server to one client | Only the client named in `to` (same room, not the sender). Not replayed. | The requester's public ECDH key (base64url). |
+| `key-grant` | client to server to one client | Only the client named in `to` (same room, not the sender). Not replayed. | The wrapped room key (base64url of iv + AES-GCM). The requester accepts it only when `from` is the offerer it revealed to. |
 | `pair-create` | client to server | The hub only | Empty. |
 | `pair-code` | server to client | The client that asked | 8-character code. |
 | `file` | server to clients | Everyone in the room, including the uploader | One file entry as JSON. |

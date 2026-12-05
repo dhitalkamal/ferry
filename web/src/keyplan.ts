@@ -4,6 +4,7 @@ export interface KeyState {
   peersKnown: boolean; // first peers message after this hello has arrived
   peers: number;
   requesting: boolean;
+  linked: boolean; // joined by code or ?room= link, so this room may already have a key
 }
 
 export type KeyPlan = "wait" | "generate" | "request" | "none";
@@ -12,5 +13,7 @@ export type KeyPlan = "wait" | "generate" | "request" | "none";
 export function decide(s: KeyState): KeyPlan {
   if (s.hasKey || s.requesting) return "none";
   if (!s.keyLoaded || !s.peersKnown) return "wait";
-  return s.peers <= 1 ? "generate" : "request";
+  if (s.peers > 1) return "request";
+  // a linked room must never get a second key; wait for a holder
+  return s.linked ? "wait" : "generate";
 }

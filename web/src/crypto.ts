@@ -57,12 +57,27 @@ async function open(key: CryptoKey, aad: string, data: string): Promise<Uint8Arr
   return new Uint8Array(await subtle.decrypt({ name: "AES-GCM", iv, additionalData: enc.encode(aad) }, key, ct));
 }
 
-export function encrypt(key: CryptoKey, rid: string, text: string): Promise<string> {
-  return seal(key, rid, enc.encode(text));
+export interface TextMsg {
+  t: string;
+  ts: number; // unix ms at the sender
 }
 
-export async function decrypt(key: CryptoKey, rid: string, data: string): Promise<string> {
-  return dec.decode(await open(key, rid, data));
+export function encrypt(key: CryptoKey, rid: string, text: string, ts: number = Date.now()): Promise<string> {
+  return seal(key, rid, enc.encode(JSON.stringify({ t: text, ts })));
+}
+
+export async function decrypt(key: CryptoKey, rid: string, data: string): Promise<TextMsg> {
+  const m = JSON.parse(dec.decode(await open(key, rid, data))) as Partial<TextMsg>;
+  if (typeof m.t !== "string" || typeof m.ts !== "number" || !Number.isFinite(m.ts)) {
+    throw new Error("bad text message");
+  }
+  return { t: m.t, ts: m.ts };
+}
+
+// A text is taken only when newer than the newest one taken so far, so an
+// old ciphertext cannot be replayed over newer text.
+export function acceptText(lastTs: number, ts: number): boolean {
+  return ts > lastTs;
 }
 
 // Raw bytes: iv(12) || ciphertext, for file bodies. aad binds the purpose.
@@ -90,12 +105,17 @@ export async function decryptBytes(
 }
 
 export interface FileMeta {
+  fid: string; // random per upload; binds the body to this metadata
   name: string;
   type: string;
   size: number;
 }
 
-export const fileAad = (rid: string): string => `${rid}:file`;
+export const fileAad = (rid: string, fid: string): string => `${rid}:file:${fid}`;
+
+export function newFid(): string {
+  return b64uEncode(globalThis.crypto.getRandomValues(new Uint8Array(16)));
+}
 export const metaAad = (rid: string): string => `${rid}:meta`;
 
 export function encryptMeta(key: CryptoKey, rid: string, meta: FileMeta): Promise<string> {
@@ -104,10 +124,10 @@ export function encryptMeta(key: CryptoKey, rid: string, meta: FileMeta): Promis
 
 export async function decryptMeta(key: CryptoKey, rid: string, data: string): Promise<FileMeta> {
   const m = JSON.parse(dec.decode(await open(key, metaAad(rid), data))) as Partial<FileMeta>;
-  if (typeof m.name !== "string" || typeof m.type !== "string" || typeof m.size !== "number") {
+  if (typeof m.fid !== "string" || typeof m.name !== "string" || typeof m.type !== "string" || typeof m.size !== "number") {
     throw new Error("bad file metadata");
   }
-  return { name: m.name, type: m.type, size: m.size };
+  return { fid: m.fid, name: m.name, type: m.type, size: m.size };
 }
 
 export interface Request {
@@ -150,13 +170,27 @@ function compareBytes(a: Uint8Array, b: Uint8Array): number {
   return a.length - b.length;
 }
 
+// The requester commits to its key before it sees any offer.
+export async function commitment(pub: string): Promise<string> {
+  return b64uEncode(new Uint8Array(await subtle.digest("SHA-256", b64uDecode(pub))));
+}
+
+export async function checkCommitment(pub: string, commit: string): Promise<boolean> {
+  try {
+    const a = b64uDecode(await commitment(pub));
+    const b = b64uDecode(commit);
+    return a.length === b.length && a.every((v, i) => v === b[i]);
+  } catch {
+    return false;
+  }
+}
+
 export interface Grant {
-  data: string; // JSON {"pub","box"} to send as key-grant data
+  data: string; // the wrapped room key, sent as key-grant data
   code: string;
 }
 
-// `mine` is the approver's one-time pair, made when the request arrived so the
-// approver can show the confirm code before approving.
+// `mine` is the approver's one-time pair, sent as the key-offer.
 export async function makeGrant(
   roomKey: CryptoKey,
   rid: string,
@@ -165,9 +199,8 @@ export async function makeGrant(
 ): Promise<Grant> {
   const wrap = await wrapKey(mine.priv, requesterPub, rid);
   const raw = new Uint8Array(await subtle.exportKey("raw", roomKey));
-  const box = await seal(wrap, rid, raw);
   return {
-    data: JSON.stringify({ pub: mine.pub, box }),
+    data: await seal(wrap, rid, raw),
     code: await confirmCode(mine.pub, requesterPub),
   };
 }
@@ -177,12 +210,10 @@ export interface Opened {
   code: string;
 }
 
-export async function openGrant(req: Request, rid: string, data: string): Promise<Opened> {
-  const g = JSON.parse(data) as { pub?: unknown; box?: unknown };
-  if (typeof g.pub !== "string" || typeof g.box !== "string") throw new Error("bad grant");
-  const wrap = await wrapKey(req.priv, g.pub, rid);
-  const raw = await open(wrap, rid, g.box);
+export async function openGrant(req: Request, rid: string, offerPub: string, data: string): Promise<Opened> {
+  const wrap = await wrapKey(req.priv, offerPub, rid);
+  const raw = await open(wrap, rid, data);
   if (raw.length !== 32) throw new Error("bad room key");
   const key = await subtle.importKey("raw", raw, { name: "AES-GCM" }, true, ["encrypt", "decrypt"]);
-  return { key, code: await confirmCode(g.pub, req.pub) };
+  return { key, code: await confirmCode(offerPub, req.pub) };
 }

@@ -50,11 +50,20 @@ async function open(key, aad, data) {
     const ct = all.slice(12);
     return new Uint8Array(await subtle.decrypt({ name: "AES-GCM", iv, additionalData: enc.encode(aad) }, key, ct));
 }
-export function encrypt(key, rid, text) {
-    return seal(key, rid, enc.encode(text));
+export function encrypt(key, rid, text, ts = Date.now()) {
+    return seal(key, rid, enc.encode(JSON.stringify({ t: text, ts })));
 }
 export async function decrypt(key, rid, data) {
-    return dec.decode(await open(key, rid, data));
+    const m = JSON.parse(dec.decode(await open(key, rid, data)));
+    if (typeof m.t !== "string" || typeof m.ts !== "number" || !Number.isFinite(m.ts)) {
+        throw new Error("bad text message");
+    }
+    return { t: m.t, ts: m.ts };
+}
+// A text is taken only when newer than the newest one taken so far, so an
+// old ciphertext cannot be replayed over newer text.
+export function acceptText(lastTs, ts) {
+    return ts > lastTs;
 }
 // Raw bytes: iv(12) || ciphertext, for file bodies. aad binds the purpose.
 export async function encryptBytes(key, aad, plain) {
@@ -69,17 +78,20 @@ export async function decryptBytes(key, aad, data) {
     const ct = data.slice(12);
     return new Uint8Array(await subtle.decrypt({ name: "AES-GCM", iv, additionalData: enc.encode(aad) }, key, ct));
 }
-export const fileAad = (rid) => `${rid}:file`;
+export const fileAad = (rid, fid) => `${rid}:file:${fid}`;
+export function newFid() {
+    return b64uEncode(globalThis.crypto.getRandomValues(new Uint8Array(16)));
+}
 export const metaAad = (rid) => `${rid}:meta`;
 export function encryptMeta(key, rid, meta) {
     return seal(key, metaAad(rid), enc.encode(JSON.stringify(meta)));
 }
 export async function decryptMeta(key, rid, data) {
     const m = JSON.parse(dec.decode(await open(key, metaAad(rid), data)));
-    if (typeof m.name !== "string" || typeof m.type !== "string" || typeof m.size !== "number") {
+    if (typeof m.fid !== "string" || typeof m.name !== "string" || typeof m.type !== "string" || typeof m.size !== "number") {
         throw new Error("bad file metadata");
     }
-    return { name: m.name, type: m.type, size: m.size };
+    return { fid: m.fid, name: m.name, type: m.type, size: m.size };
 }
 export async function makeRequest() {
     const pair = await subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
@@ -107,25 +119,34 @@ function compareBytes(a, b) {
     }
     return a.length - b.length;
 }
-// `mine` is the approver's one-time pair, made when the request arrived so the
-// approver can show the confirm code before approving.
+// The requester commits to its key before it sees any offer.
+export async function commitment(pub) {
+    return b64uEncode(new Uint8Array(await subtle.digest("SHA-256", b64uDecode(pub))));
+}
+export async function checkCommitment(pub, commit) {
+    try {
+        const a = b64uDecode(await commitment(pub));
+        const b = b64uDecode(commit);
+        return a.length === b.length && a.every((v, i) => v === b[i]);
+    }
+    catch {
+        return false;
+    }
+}
+// `mine` is the approver's one-time pair, sent as the key-offer.
 export async function makeGrant(roomKey, rid, requesterPub, mine) {
     const wrap = await wrapKey(mine.priv, requesterPub, rid);
     const raw = new Uint8Array(await subtle.exportKey("raw", roomKey));
-    const box = await seal(wrap, rid, raw);
     return {
-        data: JSON.stringify({ pub: mine.pub, box }),
+        data: await seal(wrap, rid, raw),
         code: await confirmCode(mine.pub, requesterPub),
     };
 }
-export async function openGrant(req, rid, data) {
-    const g = JSON.parse(data);
-    if (typeof g.pub !== "string" || typeof g.box !== "string")
-        throw new Error("bad grant");
-    const wrap = await wrapKey(req.priv, g.pub, rid);
-    const raw = await open(wrap, rid, g.box);
+export async function openGrant(req, rid, offerPub, data) {
+    const wrap = await wrapKey(req.priv, offerPub, rid);
+    const raw = await open(wrap, rid, data);
     if (raw.length !== 32)
         throw new Error("bad room key");
     const key = await subtle.importKey("raw", raw, { name: "AES-GCM" }, true, ["encrypt", "decrypt"]);
-    return { key, code: await confirmCode(g.pub, req.pub) };
+    return { key, code: await confirmCode(offerPub, req.pub) };
 }

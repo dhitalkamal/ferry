@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { decide } from "../static/js/keyplan.js";
 
-const base = { hasKey: false, keyLoaded: true, peersKnown: true, peers: 1, requesting: false };
+const base = { hasKey: false, keyLoaded: true, peersKnown: true, peers: 1, requesting: false, linked: false };
 
 test("peers unknown waits", () => {
   assert.equal(decide({ ...base, peersKnown: false }), "wait");
@@ -22,4 +22,10 @@ test("has key does nothing", () => {
 });
 test("already requesting does nothing", () => {
   assert.equal(decide({ ...base, peers: 3, requesting: true }), "none");
+});
+test("linked, alone and keyless waits instead of generating", () => {
+  assert.equal(decide({ ...base, linked: true }), "wait");
+});
+test("linked with peers still requests", () => {
+  assert.equal(decide({ ...base, linked: true, peers: 2 }), "request");
 });
