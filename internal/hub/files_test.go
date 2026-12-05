@@ -12,7 +12,7 @@ import (
 
 	"github.com/coder/websocket"
 
-	"wifi-clip/internal/files"
+	"ferry/internal/files"
 )
 
 func newFilesEnv(t *testing.T) (*env, *httptest.Server) {

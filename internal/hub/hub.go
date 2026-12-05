@@ -20,8 +20,8 @@ import (
 
 	"github.com/coder/websocket"
 
-	"wifi-clip/internal/files"
-	"wifi-clip/internal/pair"
+	"ferry/internal/files"
+	"ferry/internal/pair"
 )
 
 const (

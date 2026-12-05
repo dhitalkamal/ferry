@@ -35,7 +35,7 @@ func TestIndex(t *testing.T) {
 	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
 		t.Errorf("Content-Type = %q, want text/html", ct)
 	}
-	if !strings.Contains(body, "<title>wifi-clip</title>") {
+	if !strings.Contains(body, "<title>ferry</title>") {
 		t.Errorf("body missing page title: %q", body)
 	}
 }

@@ -6,7 +6,7 @@ import (
 	"net/http"
 	"strings"
 
-	assets "wifi-clip/web"
+	assets "ferry/web"
 )
 
 // CSP allows only our own origin. The QR is drawn on a canvas and downloads

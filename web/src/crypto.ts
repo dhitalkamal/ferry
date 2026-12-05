@@ -140,7 +140,7 @@ async function wrapKey(priv: CryptoKey, peerPub: string, rid: string): Promise<C
   const shared = await subtle.deriveBits({ name: "ECDH", public: peer }, priv, 256);
   const base = await subtle.importKey("raw", shared, "HKDF", false, ["deriveKey"]);
   return subtle.deriveKey(
-    { name: "HKDF", hash: "SHA-256", salt: enc.encode(rid), info: enc.encode("wifi-clip key grant") },
+    { name: "HKDF", hash: "SHA-256", salt: enc.encode(rid), info: enc.encode("ferry key grant") },
     base,
     { name: "AES-GCM", length: 256 },
     false,

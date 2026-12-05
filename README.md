@@ -1,4 +1,4 @@
-# wifi-clip
+# ferry
 
 A no-login shared clipboard. Open the page on two devices and what you type or drop on one shows up on the other.
 
@@ -17,7 +17,7 @@ You need:
 
 ```sh
 make build
-./bin/wifi-clip -addr :8080
+./bin/ferry -addr :8080
 ```
 
 Open `http://<your-computer-ip>:8080` on two devices on the same network. The first device creates the key. The second asks to join, and you approve it on the first.
@@ -43,21 +43,21 @@ clip.example.com {
 }
 ```
 
-Start wifi-clip with `-trust-proxy` so rooms follow the visitor's address, not the proxy's. Bind it to the loopback address so nobody can reach it without the proxy and spoof `X-Forwarded-For`:
+Start ferry with `-trust-proxy` so rooms follow the visitor's address, not the proxy's. Bind it to the loopback address so nobody can reach it without the proxy and spoof `X-Forwarded-For`:
 
 ```sh
-./bin/wifi-clip -addr 127.0.0.1:8080 -trust-proxy -max-storage 2G
+./bin/ferry -addr 127.0.0.1:8080 -trust-proxy -max-storage 2G
 ```
 
-systemd unit, `/etc/systemd/system/wifi-clip.service`:
+systemd unit, `/etc/systemd/system/ferry.service`:
 
 ```
 [Unit]
-Description=wifi-clip
+Description=ferry
 After=network.target
 
 [Service]
-ExecStart=/usr/local/bin/wifi-clip -addr 127.0.0.1:8080 -trust-proxy
+ExecStart=/usr/local/bin/ferry -addr 127.0.0.1:8080 -trust-proxy
 Restart=on-failure
 DynamicUser=yes
 PrivateTmp=yes
@@ -79,9 +79,9 @@ Server limits for public use: uploads only go to rooms with a connected device, 
 | `make vet` | `go vet ./...` |
 | `make test` | `go test -race ./...` |
 | `make test-web` | Compiles the TypeScript, then runs the Node tests in `web/test/`. |
-| `make build` | Builds `bin/wifi-clip`. |
+| `make build` | Builds `bin/ferry`. |
 | `make web` | `npm run build:web`: compiles `web/src/*.ts` into `web/static/js/`. |
-| `make run` | `make build`, then starts `./bin/wifi-clip` with default flags. |
+| `make run` | `make build`, then starts `./bin/ferry` with default flags. |
 
 ## Security model
 

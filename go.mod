@@ -1,4 +1,4 @@
-module wifi-clip
+module ferry
 
 go 1.26.5
 

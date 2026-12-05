@@ -13,10 +13,10 @@ test-web:
 	npm run test:web
 
 build:
-	go build -o bin/wifi-clip ./cmd/wifi-clip
+	go build -o bin/ferry ./cmd/ferry
 
 web:
 	npm run build:web
 
 run: build
-	./bin/wifi-clip
+	./bin/ferry

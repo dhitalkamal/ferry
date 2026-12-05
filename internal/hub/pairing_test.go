@@ -9,7 +9,7 @@ import (
 
 	"github.com/coder/websocket"
 
-	"wifi-clip/internal/pair"
+	"ferry/internal/pair"
 )
 
 // dialQuery connects with a raw query string and returns the HTTP status when

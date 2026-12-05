@@ -1,6 +1,6 @@
 # Architecture tour
 
-wifi-clip is one Go binary. It serves a web page and relays messages. All encryption happens in the browser.
+ferry is one Go binary. It serves a web page and relays messages. All encryption happens in the browser.
 
 ## 1. The parts
 
@@ -22,7 +22,7 @@ flowchart LR
   end
 
   subgraph Server["Go binary"]
-    cmd["cmd/wifi-clip"]
+    cmd["cmd/ferry"]
     web["internal/web"]
     room["internal/room"]
     hub["internal/hub"]
@@ -54,7 +54,7 @@ Who does what:
 | `keyplan.ts` | One pure function: generate a key, ask for one, or wait. |
 | `files.ts` | Drop zone, upload, download, file list. |
 | `ui.ts` | Small DOM helpers. |
-| `cmd/wifi-clip` | Flags, wiring, start and graceful stop. |
+| `cmd/ferry` | Flags, wiring, start and graceful stop. |
 | `internal/web` | Serves the embedded page and `/healthz`. |
 | `internal/room` | Turns a request into a network room key. |
 | `internal/hub` | Rooms, clients, relay of messages. |
@@ -173,7 +173,7 @@ sequenceDiagram
 
 | # | File | Look for | Go concepts |
 | --- | --- | --- | --- |
-| 1 | [cmd/wifi-clip/main.go](../cmd/wifi-clip/main.go) | How the pieces are created and joined. How Ctrl-C stops the server. | `flag`, `signal.NotifyContext`, `http.ServeMux`, `Server.Shutdown`, `defer`, `%w` errors, `io.Writer` instead of logging |
+| 1 | [cmd/ferry/main.go](../cmd/ferry/main.go) | How the pieces are created and joined. How Ctrl-C stops the server. | `flag`, `signal.NotifyContext`, `http.ServeMux`, `Server.Shutdown`, `defer`, `%w` errors, `io.Writer` instead of logging |
 | 2 | [internal/room/room.go](../internal/room/room.go) | How an address becomes a room key. | `net/netip`, pure functions, value types |
 | 3 | [internal/room/room_test.go](../internal/room/room_test.go) | A table-driven test. | `testing`, table tests |
 | 4 | [internal/pair/pair.go](../internal/pair/pair.go) | Why the clock is passed in. Why random bytes above a limit are dropped. | `crypto/rand`, injected `func() time.Time`, `sync.Mutex`, maps, `errors.Is` |
@@ -215,7 +215,7 @@ Run `make test` after each one. Write the failing test first.
 
 1. **Make the code lifetime a flag.**
    - Edit [internal/pair/pair.go](../internal/pair/pair.go): turn the `TTL` constant into a field of `Store`.
-   - Edit [cmd/wifi-clip/main.go](../cmd/wifi-clip/main.go): add a `-code-ttl` flag with `fs.Duration`, and pass it to the hub.
+   - Edit [cmd/ferry/main.go](../cmd/ferry/main.go): add a `-code-ttl` flag with `fs.Duration`, and pass it to the hub.
    - Test: `go test -race ./internal/pair -run TestExpiry`. The page countdown in `web/src/main.ts` (`CODE_TTL_MS`) is a separate constant.
 2. **Add a "typing" message.**
    - Edit the type check in `relay` in [internal/hub/hub.go](../internal/hub/hub.go) so `typing` is relayed like `text`, but not stored as `latest`.

@@ -1,4 +1,4 @@
-// Command wifi-clip serves a no-login shared clipboard.
+// Command ferry serves a no-login shared clipboard.
 package main
 
 import (
@@ -16,15 +16,15 @@ import (
 	"syscall"
 	"time"
 
-	"wifi-clip/internal/files"
-	"wifi-clip/internal/hub"
-	"wifi-clip/internal/room"
-	"wifi-clip/internal/web"
+	"ferry/internal/files"
+	"ferry/internal/hub"
+	"ferry/internal/room"
+	"ferry/internal/web"
 )
 
 func main() {
 	if err := run(os.Args[1:], os.Stderr); err != nil {
-		fmt.Fprintln(os.Stderr, "wifi-clip:", err)
+		fmt.Fprintln(os.Stderr, "ferry:", err)
 		os.Exit(1)
 	}
 }
@@ -55,7 +55,7 @@ func parseSize(s string) (int64, error) {
 }
 
 func run(args []string, out io.Writer) error {
-	fs := flag.NewFlagSet("wifi-clip", flag.ContinueOnError)
+	fs := flag.NewFlagSet("ferry", flag.ContinueOnError)
 	fs.SetOutput(out)
 	addr := fs.String("addr", ":8080", "listen address")
 	// trust the last X-Forwarded-For entry when behind our own reverse proxy
@@ -72,7 +72,7 @@ func run(args []string, out io.Writer) error {
 
 	// the temp dir goes last: sweepers and handlers must be done with it
 	if *dataDir == "" {
-		d, err := os.MkdirTemp("", "wifi-clip-")
+		d, err := os.MkdirTemp("", "ferry-")
 		if err != nil {
 			return fmt.Errorf("create data dir: %w", err)
 		}

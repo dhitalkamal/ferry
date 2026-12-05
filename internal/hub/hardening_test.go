@@ -8,7 +8,7 @@ import (
 
 	"github.com/coder/websocket"
 
-	"wifi-clip/internal/pair"
+	"ferry/internal/pair"
 )
 
 func TestCloseSendsGoingAway(t *testing.T) {

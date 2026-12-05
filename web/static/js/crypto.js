@@ -97,7 +97,7 @@ async function wrapKey(priv, peerPub, rid) {
     const peer = await subtle.importKey("raw", b64uDecode(peerPub), { name: "ECDH", namedCurve: "P-256" }, false, []);
     const shared = await subtle.deriveBits({ name: "ECDH", public: peer }, priv, 256);
     const base = await subtle.importKey("raw", shared, "HKDF", false, ["deriveKey"]);
-    return subtle.deriveKey({ name: "HKDF", hash: "SHA-256", salt: enc.encode(rid), info: enc.encode("wifi-clip key grant") }, base, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+    return subtle.deriveKey({ name: "HKDF", hash: "SHA-256", salt: enc.encode(rid), info: enc.encode("ferry key grant") }, base, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
 }
 // 4 digits from the first 2 bytes of SHA-256(sorted(pubA, pubB) concatenated)
 export async function confirmCode(pubA, pubB) {

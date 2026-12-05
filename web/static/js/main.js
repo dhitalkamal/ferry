@@ -41,7 +41,7 @@ function parseHash() {
 }
 function storedKey(rid) {
     try {
-        return localStorage.getItem(`wifi-clip:key:${rid}`);
+        return localStorage.getItem(`ferry:key:${rid}`);
     }
     catch {
         return null;
@@ -50,9 +50,9 @@ function storedKey(rid) {
 function storeKey(rid, raw) {
     try {
         if (raw === null)
-            localStorage.removeItem(`wifi-clip:key:${rid}`);
+            localStorage.removeItem(`ferry:key:${rid}`);
         else
-            localStorage.setItem(`wifi-clip:key:${rid}`, raw);
+            localStorage.setItem(`ferry:key:${rid}`, raw);
     }
     catch {
         // storage may be blocked; the key then lasts until the tab closes
