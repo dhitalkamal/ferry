@@ -1,3 +1,4 @@
+import { approveTitle } from "./names.js";
 export function setStatus(el, connected, peers, linked, dot) {
     dot?.classList.toggle("off", !connected);
     if (!connected) {
@@ -151,9 +152,9 @@ function button(label, cls, fn) {
     return b;
 }
 // Approve sheet for the key holder. The root has class "prompt".
-export function approveSheet(code, onApprove, onDeny) {
+export function approveSheet(code, label, onApprove, onDeny) {
     const root = make("div", "prompt scrim");
-    const { sheet, h } = makeSheet("A device wants to join");
+    const { sheet, h } = makeSheet(approveTitle(label));
     const ico = make("div", "warn-ico");
     ico.append(icon("i-device"));
     sheet.append(ico, h, make("p", undefined, "Approve only if the other screen shows the same code."), ...digits(code), (() => {

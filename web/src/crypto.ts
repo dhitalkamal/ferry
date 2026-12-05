@@ -1,5 +1,7 @@
 // Pure WebCrypto helpers. Nothing here touches the DOM or the network.
 
+import { sanitizeName } from "./names.js";
+
 const enc = new TextEncoder();
 const dec = new TextDecoder("utf-8", { fatal: true });
 const subtle = globalThis.crypto.subtle;
@@ -72,6 +74,18 @@ export async function decrypt(key: CryptoKey, rid: string, data: string): Promis
     throw new Error("bad text message");
   }
   return { t: m.t, ts: m.ts };
+}
+
+export const presenceAad = (rid: string): string => `${rid}:presence`;
+
+export function encryptPresence(key: CryptoKey, rid: string, name: string): Promise<string> {
+  return seal(key, presenceAad(rid), enc.encode(JSON.stringify({ n: sanitizeName(name) })));
+}
+
+export async function decryptPresence(key: CryptoKey, rid: string, data: string): Promise<string> {
+  const m = JSON.parse(dec.decode(await open(key, presenceAad(rid), data))) as { n?: unknown };
+  if (typeof m.n !== "string") throw new Error("bad presence");
+  return sanitizeName(m.n);
 }
 
 // Raw bytes: iv(12) || ciphertext, for file bodies. aad binds the purpose.

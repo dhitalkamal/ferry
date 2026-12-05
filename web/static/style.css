@@ -106,6 +106,15 @@ h1 { font-size: 34px; font-weight: 700; letter-spacing: 0.2px; margin: 0; }
 .lock { display: inline-flex; align-items: center; gap: 4px; color: var(--text2); font-weight: 500; }
 .lock svg { width: 14px; height: 14px; }
 .lock.on { color: var(--green-text); }
+.status-btn { color: inherit; font: inherit; padding: 2px 6px; margin: 0 -6px; border-radius: 6px; text-align: left; }
+.status-btn:hover { background: var(--accent-soft); }
+.dev-self { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 4px 8px; margin: 10px 0 8px; font-size: 16px; }
+.dev-label { color: var(--text2); }
+.dev-form { display: flex; align-items: center; gap: 8px; }
+.dev-form[hidden], .dev-self [hidden] { display: none; }
+.dev-form input { min-height: 40px; padding: 0 12px; border-radius: 10px; background: var(--fill); font: inherit; color: inherit; border: 0; width: 180px; max-width: 100%; }
+.dev-list { list-style: none; margin: 8px 0 10px; padding: 0; color: var(--text); font-size: 16px; }
+.dev-list li { padding: 8px 0; border-top: 1px solid var(--fill); overflow-wrap: anywhere; }
 .text-btn { color: var(--accent); font-size: 15px; padding: 2px 6px; border-radius: 6px; }
 .text-btn:hover { background: var(--accent-soft); }
 .head-actions { display: flex; align-items: center; gap: 8px; min-height: 41px; }

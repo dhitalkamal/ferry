@@ -267,6 +267,11 @@ func (h *Hub) leave(key string, c *client) {
 		}
 		return
 	}
+	// others drop the name they hold for this client
+	left := encode(Message{Type: "left", From: c.id})
+	for _, o := range rm.clients {
+		o.enqueue(left)
+	}
 	rm.broadcastPeers()
 }
 
@@ -293,7 +298,7 @@ func (h *Hub) relay(key string, from *client, raw []byte) {
 		from.enqueue(encode(Message{Type: "pair-code", Data: code}))
 		return
 	}
-	if m.Type != "text" && m.Type != "key-request" && !directed(m.Type) {
+	if m.Type != "text" && m.Type != "key-request" && m.Type != "presence" && !directed(m.Type) {
 		return
 	}
 	m.From = from.id

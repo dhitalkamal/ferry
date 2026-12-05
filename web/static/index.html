@@ -41,7 +41,7 @@
         </div>
         <div class="sub">
           <span id="dot" class="dot off" aria-hidden="true"></span>
-          <span id="status" role="status">connecting...</span>
+          <button id="status" class="status-btn" type="button" aria-haspopup="dialog">connecting...</button>
           <span id="lock" class="lock" role="status"><svg aria-hidden="true"><use href="#i-lock"/></svg><span id="lock-text">Waiting for access</span></span>
           <button id="leave-btn" class="text-btn" type="button" hidden>Leave room</button>
         </div>
@@ -115,6 +115,27 @@
         <button id="join-btn" class="btn primary" type="submit">Join</button>
       </div>
     </form>
+  </div>
+
+  <div id="devices-sheet" class="scrim" hidden>
+    <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="devices-title" tabindex="-1">
+      <div class="grabber"></div>
+      <h2 id="devices-title">Devices</h2>
+      <div class="dev-self">
+        <span class="dev-label">This device:</span>
+        <strong id="devices-self"></strong>
+        <button id="devices-edit" class="text-btn" type="button">Edit</button>
+        <form id="devices-form" class="dev-form" hidden novalidate>
+          <input id="devices-input" aria-label="Device name" maxlength="64" autocomplete="off" spellcheck="false" data-autofocus>
+          <button class="text-btn" type="submit">Save</button>
+        </form>
+      </div>
+      <ul id="devices-list" class="dev-list"></ul>
+      <p id="devices-count" class="timer" aria-live="polite"></p>
+      <div class="btns">
+        <button id="devices-done" class="btn primary" type="button">Done</button>
+      </div>
+    </div>
   </div>
 
   <div id="waiting" class="scrim" hidden></div>

@@ -93,7 +93,7 @@ sequenceDiagram
   S-->>A: peers (2)
   Note over B: decide(): peers > 1 so request
   Note over B: makeRequest (one-time ECDH pair pubB)
-  B->>S: key-request (data = SHA-256(pubB), a commitment)
+  B->>S: key-request (data = JSON {c: SHA-256(pubB), n: label})
   S-->>A: key-request (from = B's id)
   Note over A: OfferGate: only one offer at a time. Ignores further requests while one is outstanding (30 s without a reveal, then 3 s pause; 3 s pause after Deny)
   Note over A: makeRequest (fresh pair pubA), answers without a click
@@ -197,7 +197,9 @@ All WebSocket messages are JSON: `{type, from, data, to?}`. The hub only reads `
 | `files` | server to client | The joining client only | JSON list of file entries (`id`, `meta`, `size`, `expires`). |
 | `peers` | server to client | Everyone in the room, on each join or leave | Number of devices, as text. |
 | `text` | client to server to clients | Everyone in the room except the sender. The latest one is replayed to joiners. | Ciphertext (base64url of iv + AES-GCM) of JSON `{t, ts}`. Devices ignore a `ts` older than the newest one taken. |
-| `key-request` | client to server to clients | Everyone in the room except the sender. Not replayed. | Commitment: base64url of SHA-256 of the requester's one-time public key. |
+| `key-request` | client to server to clients | Everyone in the room except the sender. Not replayed. | JSON `{"c", "n"}`. `c` is the commitment: base64url of SHA-256 of the requester's one-time public key. `n` is the device name, max 32 characters. This label is not encrypted, so the server can read it. The approver treats it as untrusted text. |
+| `presence` | client to server to clients | Everyone in the room except the sender. Relay only: never stored, never replayed to a late joiner. | Ciphertext (same format as `text`, additional data `<rid>:presence`) of JSON `{n}`, the sender's device name. Sent when the key is ready, when the name changes, and 300 ms after the peer count goes up. |
+| `left` | server to clients | Everyone still in the room, when a client disconnects | Empty. `from` is the id of the client that left, so others drop its name. Sent by the server only; a client cannot send it. |
 | `key-offer` | client to server to one client | Only the client named in `to` (same room, not the sender). Not replayed. | The offerer's fresh one-time public ECDH key (base64url). |
 | `key-reveal` | client to server to one client | Only the client named in `to` (same room, not the sender). Not replayed. | The requester's public ECDH key (base64url). |
 | `key-grant` | client to server to one client | Only the client named in `to` (same room, not the sender). Not replayed. | The wrapped room key (base64url of iv + AES-GCM). The requester accepts it only when `from` is the offerer it revealed to. |

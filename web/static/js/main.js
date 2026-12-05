@@ -1,6 +1,7 @@
-import { b64uDecode, checkCommitment, commitment, confirmCode, decrypt, encrypt, exportRoomKey, generateRoomKey, importRoomKey, makeGrant, makeRequest, openGrant, } from "./crypto.js";
+import { b64uDecode, checkCommitment, commitment, confirmCode, decrypt, decryptPresence, encrypt, encryptPresence, exportRoomKey, generateRoomKey, importRoomKey, makeGrant, makeRequest, openGrant, } from "./crypto.js";
 import { FileShare } from "./files.js";
 import { decide } from "./keyplan.js";
+import { NAME_KEY, buildKeyRequest, defaultName, parseKeyRequest, sanitizeName } from "./names.js";
 import { Latest, OfferGate, OfferQueue, decideIncoming, keyCandidates, nextTs, pendingFor } from "./races.js";
 import { appendShared, joinShared, sharedIdFromSearch, withoutShared } from "./share.js";
 import { deleteShared, readShared } from "./sharestore.js";
@@ -16,6 +17,14 @@ function el(id) {
 }
 const clip = el("clip");
 const status = el("status");
+const devicesSheet = el("devices-sheet");
+const devSelf = el("devices-self");
+const devEdit = el("devices-edit");
+const devForm = el("devices-form");
+const devInput = el("devices-input");
+const devList = el("devices-list");
+const devCount = el("devices-count");
+const devDone = el("devices-done");
 const linkBtn = el("link-btn");
 const leaveBtn = el("leave-btn");
 const panel = el("link-panel");
@@ -116,6 +125,20 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
     // holder side: one outstanding offer at a time
     const gate = new OfferGate(Date.now);
     let offer = null;
+    // device names: ours is stored; the others arrive end-to-end encrypted
+    const loadName = () => {
+        let saved = "";
+        try {
+            saved = sanitizeName(localStorage.getItem(NAME_KEY));
+        }
+        catch {
+            // storage blocked: use the default
+        }
+        return saved || defaultName(navigator.userAgent, navigator.maxTouchPoints);
+    };
+    let myName = loadName();
+    const names = new Map(); // client id -> name
+    const rawPresence = new Map(); // sealed, kept until the key is ready
     let lastTs = 0; // newest text timestamp accepted in this room
     let confirming = false; // a grant was opened and awaits the user's check
     let incoming = null; // latest ciphertext seen, kept until a key arrives
@@ -130,7 +153,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
     const ok = (msg) => toast.show(msg, true);
     let lastSync = 0; // when text last went out or came in, ms; 0 = never
     let lastLink = ""; // the link the open Link device sheet shows
-    const sheets = new Sheets(app, [panel, enterSheet, waiting, approvals]);
+    const sheets = new Sheets(app, [panel, enterSheet, devicesSheet, waiting, approvals]);
     const paintSync = () => {
         syncLabel.textContent = lastSync ? (Date.now() - lastSync < 60_000 ? "Synced just now" : `Synced ${formatAgo(Date.now() - lastSync)}`) : "Not synced yet";
     };
@@ -198,14 +221,26 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
                 share.remove(m.data);
             }
             else if (m.type === "peers") {
+                const before = peers;
                 peers = Number(m.data) || 1;
                 peersKnown = true;
+                if (peers > before)
+                    sendPresenceSoon();
+                paintDevices();
                 refreshStatus(true);
                 if (keyReady)
                     void seekKey();
             }
             else if (m.type === "key-request") {
                 void onKeyRequest(m.from, m.data);
+            }
+            else if (m.type === "presence") {
+                void onPresence(m.from, m.data);
+            }
+            else if (m.type === "left") {
+                names.delete(m.from);
+                rawPresence.delete(m.from);
+                paintDevices();
             }
             else if (m.type === "key-offer") {
                 void onKeyOffer(m.from, m.data);
@@ -219,6 +254,9 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
             else if (m.type === "hello") {
                 rid = m.data;
                 peersKnown = false;
+                names.clear();
+                rawPresence.clear();
+                paintDevices();
                 // text typed in another room must never go to this one
                 pending = pendingFor(pending, m.data);
                 // a ciphertext from the previous room must never meet this room's key
@@ -256,6 +294,54 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
         copyBtn.disabled = key === null;
         clearBtn.disabled = key === null;
         setLock(lock, key !== null);
+        if (key) {
+            void sendPresence();
+            for (const [from, data] of Array.from(rawPresence))
+                void onPresence(from, data);
+        }
+        else {
+            names.clear();
+            paintDevices();
+        }
+    }
+    async function sendPresence() {
+        const key = roomKey;
+        const my = epoch;
+        if (!key || !rid)
+            return;
+        try {
+            const data = await encryptPresence(key, rid, myName);
+            if (my !== epoch || key !== roomKey)
+                return;
+            socket.send({ type: "presence", from: "", data });
+        }
+        catch {
+            // a name is not worth an error
+        }
+    }
+    const sendPresenceSoon = debounce(() => void sendPresence(), 300);
+    async function onPresence(from, data) {
+        if (!from || typeof data !== "string")
+            return;
+        if (!roomKey) {
+            // the key may arrive later; keep a few
+            if (rawPresence.size < 64 || rawPresence.has(from))
+                rawPresence.set(from, data);
+            return;
+        }
+        const my = epoch;
+        const key = roomKey;
+        try {
+            const name = await decryptPresence(key, rid, data);
+            if (my !== epoch || key !== roomKey || !name)
+                return;
+            names.set(from, name);
+            rawPresence.delete(from);
+            paintDevices();
+        }
+        catch {
+            // wrong room or key: ignore
+        }
     }
     function clearRequest() {
         if (requesting) {
@@ -370,7 +456,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
         }, REQUEST_TTL_MS);
         requesting = { req, timer, offerer: "", offerPub: "", queue: new OfferQueue(5), advance: undefined };
         renderWaiting(waiting, null);
-        socket.send({ type: "key-request", from: "", data: commit });
+        socket.send({ type: "key-request", from: "", data: buildKeyRequest(commit, myName) });
     }
     async function adopt(key) {
         const my = epoch;
@@ -397,9 +483,13 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
     // holder: answer one request at a time. While an offer is outstanding,
     // further requests are ignored, so a hostile server cannot collect many
     // offers and look for one whose code matches.
-    async function onKeyRequest(from, commit) {
+    async function onKeyRequest(from, data) {
         if (!roomKey || !from)
             return;
+        const parsed = parseKeyRequest(data);
+        if (!parsed)
+            return;
+        const { commit, label } = parsed;
         const my = epoch;
         try {
             if (b64uDecode(commit).length !== 32)
@@ -421,7 +511,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
         if (my !== epoch || !roomKey)
             return;
         dropBox(from);
-        offer = { from, mine, commit };
+        offer = { from, mine, commit, label };
         socket.send({ type: "key-offer", from: "", to: from, data: mine.pub });
     }
     // requester: tries one offer at a time; the others wait in a short queue
@@ -503,7 +593,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
             if (approvalBoxes.get(from)?.box === box)
                 approvalBoxes.delete(from);
         };
-        const box = approveSheet(code, async () => {
+        const box = approveSheet(code, o.label, async () => {
             done();
             try {
                 const g = await makeGrant(key, rid, pubR, o.mine);
@@ -653,7 +743,68 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
         else
             say("could not copy the link");
     });
+    // ---- devices sheet ----
+    function paintDevices() {
+        if (devicesSheet.hidden)
+            return;
+        if (devForm.hidden)
+            devSelf.textContent = myName;
+        devList.replaceChildren();
+        const known = Array.from(names.values());
+        const others = Math.max(0, peers - 1);
+        for (let i = 0; i < others; i++) {
+            const li = document.createElement("li");
+            li.textContent = known[i] ?? "Device";
+            devList.append(li);
+        }
+        devCount.textContent = `${peers} ${peers === 1 ? "device" : "devices"}`;
+    }
+    const closeDevices = () => {
+        devicesSheet.hidden = true;
+        stopEdit();
+    };
+    function startEdit() {
+        devInput.value = myName;
+        devForm.hidden = false;
+        devEdit.hidden = true;
+        devSelf.hidden = true;
+        devInput.focus();
+        devInput.select();
+    }
+    function stopEdit() {
+        devForm.hidden = true;
+        devEdit.hidden = false;
+        devSelf.hidden = false;
+    }
+    status.addEventListener("click", () => {
+        devicesSheet.hidden = false;
+        stopEdit();
+        paintDevices();
+    });
+    devEdit.addEventListener("click", startEdit);
+    devDone.addEventListener("click", closeDevices);
+    sheets.dismissible(devicesSheet, { can: () => true, dismiss: closeDevices });
+    devForm.addEventListener("submit", (ev) => {
+        ev.preventDefault();
+        const next = sanitizeName(devInput.value);
+        if (!next) {
+            say("Enter a name of 1 to 32 characters");
+            return;
+        }
+        myName = next;
+        try {
+            localStorage.setItem(NAME_KEY, next);
+        }
+        catch {
+            // kept for this visit only
+        }
+        stopEdit();
+        paintDevices();
+        void sendPresence();
+    });
     leaveBtn.addEventListener("click", () => {
+        names.clear();
+        rawPresence.clear();
         storeKey(rid, null);
         epoch++;
         keyReady = false;

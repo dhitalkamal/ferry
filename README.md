@@ -83,6 +83,10 @@ Server limits for public use: uploads only go to rooms with a connected device, 
 | `make web` | `npm run build:web`: compiles `web/src/*.ts` into `web/static/js/`. |
 | `make run` | `make build`, then starts `./bin/ferry` with default flags. |
 
+## Device names
+
+Each device has a name, stored in the browser as `ferry:name`. It starts as a guess from the browser ("iPhone", "iPad", "Android phone", "Android tablet", "Mac", "Windows PC", "Linux PC", or "This device"). Click the device count in the header to open the Devices sheet. There you can edit the name (1 to 32 characters) and see the other devices by name.
+
 ## Security model
 
 What the server can see:
@@ -91,12 +95,14 @@ What the server can see:
 - Room ids (random, 22 characters)
 - Sizes of messages and files, and when they were sent
 - How many devices are in a room, and when a pairing code is made or used
+- The approval label: when a device asks to join, it sends its device name in the key request, so the server can read that one name. The approver sees it as untrusted text, capped at 32 characters. Do not put anything private in a device name.
 
 What the server cannot see:
 
 - Text you send
 - File contents
 - File names and types (they are encrypted too)
+- Device names inside a room (sent as encrypted "presence" messages, except the approval label above)
 - Any key
 
 How keys travel:

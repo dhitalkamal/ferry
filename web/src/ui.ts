@@ -1,3 +1,5 @@
+import { approveTitle } from "./names.js";
+
 export function setStatus(el: HTMLElement, connected: boolean, peers: number, linked: boolean, dot?: HTMLElement | null): void {
   dot?.classList.toggle("off", !connected);
   if (!connected) {
@@ -159,9 +161,9 @@ function button(label: string, cls: string, fn: () => void): HTMLButtonElement {
 }
 
 // Approve sheet for the key holder. The root has class "prompt".
-export function approveSheet(code: string, onApprove: () => void, onDeny: () => void): HTMLElement {
+export function approveSheet(code: string, label: string, onApprove: () => void, onDeny: () => void): HTMLElement {
   const root = make("div", "prompt scrim");
-  const { sheet, h } = makeSheet("A device wants to join");
+  const { sheet, h } = makeSheet(approveTitle(label));
   const ico = make("div", "warn-ico");
   ico.append(icon("i-device"));
   sheet.append(
