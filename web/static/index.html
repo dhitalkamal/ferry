@@ -2,42 +2,112 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>ferry</title>
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-  <main>
-    <h1>ferry</h1>
-    <textarea id="clip" placeholder="Type or paste here; devices on your network see it" autofocus></textarea>
-    <p id="status" role="status">connecting...</p>
-    <p id="lock" class="lock" role="status">waiting for access</p>
-    <div id="waiting" class="prompt" hidden></div>
-    <div id="approvals"></div>
-    <div class="actions">
-      <button id="link-btn" type="button">Link a device</button>
-      <button id="leave-btn" type="button" hidden>Leave</button>
-      <form id="code-form">
-        <label for="code-input">Enter code</label>
-        <input id="code-input" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="12" placeholder="ABCD-2345">
-        <button type="submit">Join</button>
-      </form>
+  <svg class="sprite" aria-hidden="true" focusable="false">
+    <symbol id="i-lock" viewBox="0 0 24 24"><path fill="currentColor" d="M7 10V7a5 5 0 0 1 10 0v3h1a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h1Zm2 0h6V7a3 3 0 0 0-6 0v3Z"/></symbol>
+    <symbol id="i-qr" viewBox="0 0 24 24"><path fill="currentColor" d="M3 3h8v8H3V3Zm2 2v4h4V5H5Zm8-2h8v8h-8V3Zm2 2v4h4V5h-4ZM3 13h8v8H3v-8Zm2 2v4h4v-4H5Zm8-2h3v3h-3v-3Zm5 0h3v3h-3v-3Zm-5 5h3v3h-3v-3Zm5 0h3v3h-3v-3Z"/></symbol>
+    <symbol id="i-key" viewBox="0 0 24 24"><path fill="currentColor" d="M3 6h18v12H3V6Zm2 2v8h14V8H5Zm2 2h2v2H7v-2Zm4 0h2v2h-2v-2Zm4 0h2v2h-2v-2Zm-8 3h10v1.5H7V13Z"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><path fill="currentColor" d="M8 8V5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-3v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2h3Zm2 0h4a2 2 0 0 1 2 2v4h3V5h-9v3Zm-5 2v9h9v-9H5Z"/></symbol>
+    <symbol id="i-down" viewBox="0 0 24 24"><path fill="currentColor" d="M11 4h2v10.2l3.6-3.6 1.4 1.4-6 6-6-6 1.4-1.4 3.6 3.6V4ZM5 19h14v2H5v-2Z"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path fill="currentColor" d="M11 5h2v6h6v2h-6v6h-2v-6H5v-2h6V5Z"/></symbol>
+    <symbol id="i-doc" viewBox="0 0 24 24"><path fill="currentColor" d="M6 2h8l6 6v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2Zm7 1.5V9h5.5L13 3.5Z"/></symbol>
+    <symbol id="i-img" viewBox="0 0 24 24"><path fill="currentColor" d="M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Zm0 13 5-6 4 5 3-3 4 4V6H4v11Zm11-8a2 2 0 1 1 0-.01V9Z"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path fill="currentColor" d="m9.5 16.2-4.2-4.2-1.4 1.4 5.6 5.6 11-11-1.4-1.4z"/></symbol>
+    <symbol id="i-device" viewBox="0 0 24 24"><path fill="currentColor" d="M7 2h10a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2Zm0 2v16h10V4H7Zm4 13h2v2h-2v-2Z"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path fill="currentColor" d="M9 3h6l1 2h4v2H4V5h4l1-2Zm-3 6h12l-1 11a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2L6 9Zm3 2v8h2v-8H9Zm4 0v8h2v-8h-2Z"/></symbol>
+    <symbol id="i-warn" viewBox="0 0 24 24"><path fill="currentColor" d="M12 2 1 21h22L12 2Zm-1 7h2v6h-2V9Zm0 8h2v2h-2v-2Z"/></symbol>
+  </svg>
+
+  <div class="app" id="app">
+    <header>
+      <div>
+        <h1>Ferry</h1>
+        <div class="sub">
+          <span id="dot" class="dot off" aria-hidden="true"></span>
+          <span id="status" role="status">connecting...</span>
+          <span id="lock" class="lock" role="status"><svg aria-hidden="true"><use href="#i-lock"/></svg><span id="lock-text">Waiting for access</span></span>
+          <button id="leave-btn" class="text-btn" type="button" hidden>Leave room</button>
+        </div>
+      </div>
+      <div class="head-actions">
+        <button id="enter-btn" class="pill-btn" type="button"><svg aria-hidden="true"><use href="#i-key"/></svg>Enter code</button>
+        <button id="link-btn" class="pill-btn primary" type="button"><svg aria-hidden="true"><use href="#i-qr"/></svg>Link device</button>
+      </div>
+    </header>
+
+    <main>
+      <div class="section-label"><h2>Clipboard</h2></div>
+      <div class="card clip">
+        <textarea id="clip" aria-label="Clipboard text" placeholder="Type or paste here; devices on your network see it" autofocus></textarea>
+        <div class="clip-bar">
+          <span id="sync-label">Not synced yet</span>
+          <div class="tools">
+            <button id="copy-btn" class="icon-btn" type="button" disabled><svg aria-hidden="true"><use href="#i-copy"/></svg>Copy</button>
+            <button id="clear-btn" class="icon-btn" type="button" disabled>Clear</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="section-label"><h2>Files</h2><span>expire after 24 h</span></div>
+      <div id="drop-zone" class="card disabled">
+        <input id="file-input" type="file" multiple hidden disabled>
+        <button id="pick-btn" class="row add-row" type="button" disabled>
+          <span class="file-ico"><svg aria-hidden="true"><use href="#i-plus"/></svg></span>
+          <span class="grow">Share a file</span>
+        </button>
+        <ul id="file-list" class="file-list"></ul>
+      </div>
+      <p class="drop-hint">Drop files anywhere to share them. Up to 25 MiB each, encrypted before they leave this device.</p>
+    </main>
+  </div>
+
+  <div id="link-panel" class="scrim" hidden>
+    <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="link-title" tabindex="-1">
+      <div class="grabber"></div>
+      <h2 id="link-title">Link a device</h2>
+      <p>Scan with the other device's camera, or type the code there.</p>
+      <div class="qr"><canvas id="link-qr" width="1" height="1" aria-label="QR code with the room link"></canvas></div>
+      <div id="link-code" class="code" aria-live="polite"></div>
+      <p class="timer"><span id="link-timer-label">Code expires in</span> <span id="link-timer"></span></p>
+      <div class="btns">
+        <button id="link-done" class="btn" type="button">Done</button>
+        <button id="share-btn" class="btn primary" type="button">Share link</button>
+      </div>
     </div>
-    <section id="drop-zone" class="drop disabled" aria-label="Share a file">
-      <p>Drop a file here, up to 25 MiB. It is encrypted before it leaves this device and deleted after 24 hours.</p>
-      <input id="file-input" type="file" multiple hidden disabled>
-      <button id="pick-btn" type="button" disabled>Share a file</button>
-      <progress id="upload-bar" max="1" value="0" hidden></progress>
-    </section>
-    <ul id="file-list" class="file-list" aria-live="polite"></ul>
-    <p id="notice" role="alert"></p>
-    <section id="link-panel" hidden>
-      <p class="code" id="link-code" aria-live="polite"></p>
-      <p class="timer">expires in <span id="link-timer"></span></p>
-      <canvas id="link-qr" width="1" height="1" aria-label="QR code with the room link"></canvas>
-      <p class="hint">Type the code on another device, or scan the QR code.</p>
-    </section>
-  </main>
+  </div>
+
+  <div id="enter-sheet" class="scrim" hidden>
+    <form id="code-form" class="sheet" role="dialog" aria-modal="true" aria-labelledby="enter-title" tabindex="-1" novalidate>
+      <div class="grabber"></div>
+      <h2 id="enter-title">Enter code</h2>
+      <p>Type the 8-character code shown on your other device.</p>
+      <div class="otp" id="otp">
+        <span class="box" aria-hidden="true"></span><span class="box" aria-hidden="true"></span><span class="box" aria-hidden="true"></span><span class="box" aria-hidden="true"></span>
+        <span class="dash" aria-hidden="true">-</span>
+        <span class="box" aria-hidden="true"></span><span class="box" aria-hidden="true"></span><span class="box" aria-hidden="true"></span><span class="box" aria-hidden="true"></span>
+        <input id="code-input" aria-label="Code" aria-describedby="code-error" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" placeholder="ABCD-2345" data-autofocus>
+      </div>
+      <p id="code-error" class="form-error" role="alert"></p>
+      <div class="btns">
+        <button id="enter-cancel" class="btn" type="button">Cancel</button>
+        <button id="join-btn" class="btn primary" type="submit">Join</button>
+      </div>
+    </form>
+  </div>
+
+  <div id="waiting" class="scrim" hidden></div>
+  <div id="approvals"></div>
+
+  <div id="drop-overlay" class="drop-overlay" aria-hidden="true"><div><svg><use href="#i-down"/></svg>Drop to share</div></div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite">
+    <svg id="toast-icon" aria-hidden="true"><use href="#i-check"/></svg><span id="notice"></span>
+  </div>
+
   <script src="/vendor/qrcode.js"></script>
   <script type="module" src="/js/main.js"></script>
 </body>

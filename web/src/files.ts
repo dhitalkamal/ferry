@@ -23,9 +23,16 @@ export function formatSize(n: number): string {
 export function formatLeft(ms: number): string {
   if (ms <= 0) return "expired";
   const hours = Math.floor(ms / 3_600_000);
-  if (hours >= 1) return `expires in ${hours} h`;
+  if (hours >= 1) return `${hours} h left`;
   const mins = Math.ceil(ms / 60_000);
-  return `expires in ${mins} min`;
+  return `${mins} min left`;
+}
+
+// "img", "pdf" or "doc": picks the row icon from the decrypted mime type
+export function fileKind(type: string): "img" | "pdf" | "doc" {
+  if (type.startsWith("image/")) return "img";
+  if (type === "application/pdf") return "pdf";
+  return "doc";
 }
 
 export interface FileEls {
@@ -33,8 +40,30 @@ export interface FileEls {
   pick: HTMLButtonElement;
   input: HTMLInputElement;
   list: HTMLElement;
-  progress: HTMLProgressElement;
+  overlay: HTMLElement;
   say: (msg: string) => void;
+}
+
+interface Upload {
+  name: string;
+  type: string;
+  pct: number;
+  bar?: HTMLElement;
+  fill?: HTMLElement;
+  label?: HTMLElement;
+}
+
+function hasFiles(ev: DragEvent): boolean {
+  return Array.from(ev.dataTransfer?.types ?? []).includes("Files") || (ev.dataTransfer?.files.length ?? 0) > 0;
+}
+
+function svgIcon(id: string): SVGSVGElement {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("aria-hidden", "true");
+  const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+  use.setAttribute("href", `#${id}`);
+  svg.append(use);
+  return svg;
 }
 
 interface Row {
@@ -49,6 +78,7 @@ export class FileShare {
   private gen = 0; // bumped when rid or key change, so late decrypts are dropped
   private queue: File[] = [];
   private uploading = false;
+  private uploads: Upload[] = [];
   private tick: number | undefined;
   private gone = new GoneSet();
 
@@ -58,19 +88,34 @@ export class FileShare {
       this.enqueue(Array.from(els.input.files ?? []));
       els.input.value = "";
     });
-    for (const t of ["dragenter", "dragover"]) {
-      els.zone.addEventListener(t, (ev) => {
-        ev.preventDefault();
-        if (this.key) els.zone.classList.add("over");
-      });
-    }
-    for (const t of ["dragleave", "drop"]) {
-      els.zone.addEventListener(t, () => els.zone.classList.remove("over"));
-    }
-    els.zone.addEventListener("drop", (ev) => {
+    // the whole page takes drops, not only the card
+    let depth = 0;
+    const hide = () => {
+      depth = 0;
+      els.overlay.classList.remove("show");
+    };
+    document.addEventListener("dragenter", (ev) => {
+      if (!hasFiles(ev)) return;
       ev.preventDefault();
-      this.enqueue(Array.from((ev as DragEvent).dataTransfer?.files ?? []));
+      depth++;
+      if (this.key) els.overlay.classList.add("show");
     });
+    document.addEventListener("dragover", (ev) => {
+      if (!hasFiles(ev)) return;
+      ev.preventDefault();
+      if (ev.dataTransfer) ev.dataTransfer.dropEffect = this.key ? "copy" : "none";
+    });
+    document.addEventListener("dragleave", () => {
+      depth = Math.max(0, depth - 1);
+      if (depth === 0) els.overlay.classList.remove("show");
+    });
+    document.addEventListener("drop", (ev) => {
+      if (!hasFiles(ev)) return;
+      ev.preventDefault();
+      hide();
+      this.enqueue(Array.from(ev.dataTransfer?.files ?? []));
+    });
+    window.addEventListener("blur", hide);
     // keeps "expires in" fresh and drops entries that ran out
     this.tick = window.setInterval(() => this.render(), 30_000);
     this.applyEnabled();
@@ -174,33 +219,47 @@ export class FileShare {
       }
     } finally {
       this.uploading = false;
-      this.els.progress.hidden = true;
     }
   }
 
   private async upload(file: File): Promise<void> {
+    const name = Array.from(file.name).slice(0, MAX_NAME_CHARS).join("");
+    const up: Upload = { name, type: file.type, pct: 0 };
+    this.uploads.push(up);
+    this.render();
+    try {
+      await this.send(file, name, up);
+    } finally {
+      this.uploads = this.uploads.filter((u) => u !== up);
+      this.render();
+    }
+  }
+
+  private setPct(up: Upload, frac: number): void {
+    up.pct = Math.max(0, Math.min(100, Math.round(frac * 100)));
+    if (up.fill) up.fill.style.width = `${up.pct}%`;
+    if (up.label) up.label.textContent = `${up.pct}%`;
+    up.bar?.setAttribute("aria-valuenow", String(up.pct));
+  }
+
+  private async send(file: File, name: string, up: Upload): Promise<void> {
     const key = this.key;
     const rid = this.rid;
     const my = this.gen;
     if (!key) throw new UserError("waiting for the room key");
-    this.els.say("");
-    const name = Array.from(file.name).slice(0, MAX_NAME_CHARS).join("");
     const fid = newFid();
     const meta = await encryptMeta(key, rid, { fid, name, type: file.type, size: file.size });
     if (meta.length > MAX_META_CHARS) throw new UserError(`${file.name} has too long a name`);
     const body = await encryptBytes(key, fileAad(rid, fid), new Uint8Array(await file.arrayBuffer()));
     if (my !== this.gen) throw new UserError("room changed; upload cancelled");
 
-    const bar = this.els.progress;
-    bar.hidden = false;
-    bar.value = 0;
     await new Promise<void>((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       xhr.open("POST", `/api/rooms/${rid}/files`);
       xhr.setRequestHeader("X-Meta", meta);
       xhr.setRequestHeader("Content-Type", "application/octet-stream");
       xhr.upload.onprogress = (ev) => {
-        if (ev.lengthComputable) bar.value = ev.loaded / ev.total;
+        if (ev.lengthComputable) this.setPct(up, ev.loaded / ev.total);
       };
       xhr.onerror = () => reject(new UserError(`could not upload ${name}: network error`));
       xhr.onload = () => {
@@ -245,18 +304,75 @@ export class FileShare {
     // the file-gone message updates the list for every device
   }
 
+  private iconBox(kind: "img" | "pdf" | "doc"): HTMLElement {
+    const ico = document.createElement("span");
+    ico.className = `file-ico ${kind}`;
+    ico.append(svgIcon(kind === "img" ? "i-img" : "i-doc"));
+    return ico;
+  }
+
+  private actButton(label: string, icon: string, row: Row, fn: () => void, disabled = false): HTMLButtonElement {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "act";
+    b.setAttribute("aria-label", label);
+    b.title = label;
+    b.dataset.id = row.entry.id;
+    b.dataset.act = label;
+    b.disabled = disabled;
+    b.append(svgIcon(icon));
+    b.addEventListener("click", fn);
+    return b;
+  }
+
   private render(): void {
     const now = Date.now();
+    const list = this.els.list;
+    // a re-render must not drop keyboard focus from a row button
+    const active = document.activeElement instanceof HTMLElement && list.contains(document.activeElement) ? document.activeElement : null;
+    const keepId = active?.dataset.id;
+    const keepAct = active?.dataset.act;
+
+    const items: HTMLElement[] = [];
+    for (const up of this.uploads) {
+      const li = document.createElement("li");
+      li.className = "row";
+      const grow = document.createElement("div");
+      grow.className = "grow";
+      const name = document.createElement("div");
+      name.className = "name";
+      name.textContent = up.name;
+      const bar = document.createElement("div");
+      bar.className = "progress";
+      bar.setAttribute("role", "progressbar");
+      bar.setAttribute("aria-label", `Uploading ${up.name}`);
+      bar.setAttribute("aria-valuemin", "0");
+      bar.setAttribute("aria-valuemax", "100");
+      const fill = document.createElement("i");
+      bar.append(fill);
+      grow.append(name, bar);
+      const label = document.createElement("span");
+      label.className = "meta";
+      up.bar = bar;
+      up.fill = fill;
+      up.label = label;
+      this.setPct(up, up.pct / 100);
+      li.append(this.iconBox(fileKind(up.type)), grow, label);
+      items.push(li);
+    }
+
     const rows = Array.from(this.rows.values())
       .filter((r) => Date.parse(r.entry.expires) > now)
       .sort((a, b) => Date.parse(a.entry.expires) - Date.parse(b.entry.expires));
-    const items = rows.map((row) => {
+    for (const row of rows) {
       const li = document.createElement("li");
-      const info = document.createElement("span");
-      info.className = "file-info";
-      const name = document.createElement("strong");
-      const sub = document.createElement("span");
-      sub.className = "file-sub";
+      li.className = "row";
+      const grow = document.createElement("div");
+      grow.className = "grow";
+      const name = document.createElement("div");
+      name.className = "name";
+      const sub = document.createElement("div");
+      sub.className = "meta";
       const left = formatLeft(Date.parse(row.entry.expires) - now);
       if (row.meta) {
         name.textContent = row.meta.name;
@@ -268,21 +384,19 @@ export class FileShare {
         name.textContent = "encrypted file (no key)";
         sub.textContent = `${formatSize(row.entry.size)} - ${left}`;
       }
-      info.append(name, sub);
-      li.append(info);
-
-      const dl = document.createElement("button");
-      dl.type = "button";
-      dl.textContent = "Download";
-      dl.disabled = !row.meta;
-      dl.addEventListener("click", () => void this.download(row));
-      const rm = document.createElement("button");
-      rm.type = "button";
-      rm.textContent = "Delete";
-      rm.addEventListener("click", () => void this.del(row));
-      li.append(dl, rm);
-      return li;
-    });
-    this.els.list.replaceChildren(...items);
+      grow.append(name, sub);
+      li.append(
+        this.iconBox(fileKind(row.meta ? row.meta.type : "")),
+        grow,
+        this.actButton("Download", "i-down", row, () => void this.download(row), !row.meta),
+        this.actButton("Delete", "i-trash", row, () => void this.del(row)),
+      );
+      items.push(li);
+    }
+    list.replaceChildren(...items);
+    if (keepId && keepAct) {
+      const again = Array.from(list.querySelectorAll<HTMLElement>("button")).find((b) => b.dataset.id === keepId && b.dataset.act === keepAct);
+      again?.focus({ preventScroll: true });
+    }
   }
 }

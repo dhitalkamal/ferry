@@ -17,7 +17,24 @@ import { FileShare, type FileEntry } from "./files.js";
 import { decide } from "./keyplan.js";
 import { Latest, OfferGate, OfferQueue, decideIncoming, keyCandidates, nextTs, pendingFor, type PendingText } from "./races.js";
 import { Socket } from "./socket.js";
-import { debounce, formatCode, formatCountdown, promptBox, setLock, setStatus, setText } from "./ui.js";
+import {
+  Sheets,
+  Toast,
+  approveSheet,
+  cleanCode,
+  copyText,
+  debounce,
+  formatAgo,
+  formatCode,
+  formatCountdown,
+  hideSheetRoot,
+  renderConfirm,
+  renderNoKey,
+  renderWaiting,
+  setLock,
+  setStatus,
+  setText,
+} from "./ui.js";
 
 const CODE_TTL_MS = 5 * 60 * 1000;
 const RID_PATTERN = /^[A-Za-z0-9_-]{22}$/;
@@ -39,7 +56,22 @@ const timerEl = el("link-timer");
 const qrCanvas = el<HTMLCanvasElement>("link-qr");
 const codeForm = el<HTMLFormElement>("code-form");
 const codeInput = el<HTMLInputElement>("code-input");
+const enterBtn = el<HTMLButtonElement>("enter-btn");
+const enterSheet = el("enter-sheet");
+const enterCancel = el<HTMLButtonElement>("enter-cancel");
+const codeError = el("code-error");
+const otp = el("otp");
+const linkDone = el<HTMLButtonElement>("link-done");
+const shareBtn = el<HTMLButtonElement>("share-btn");
+const timerLabel = el("link-timer-label");
+const syncLabel = el("sync-label");
+const copyBtn = el<HTMLButtonElement>("copy-btn");
+const clearBtn = el<HTMLButtonElement>("clear-btn");
+const dot = el("dot");
+const app = el("app");
+const toastBox = el("toast");
 const notice = el("notice");
+const dropOverlay = el("drop-overlay");
 const lock = el("lock");
 const waiting = el("waiting");
 const approvals = el("approvals");
@@ -47,7 +79,6 @@ const dropZone = el("drop-zone");
 const pickBtn = el<HTMLButtonElement>("pick-btn");
 const fileInput = el<HTMLInputElement>("file-input");
 const fileList = el("file-list");
-const uploadBar = el<HTMLProgressElement>("upload-bar");
 
 // #room=<rid>&k=<key>; the fragment never goes to the server
 function parseHash(): { rid: string; k: string } | null {
@@ -96,7 +127,7 @@ function drawQR(canvas: HTMLCanvasElement, text: string): void {
   }
 }
 
-if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCanvas && codeForm && codeInput && notice && lock && waiting && approvals && dropZone && pickBtn && fileInput && fileList && uploadBar) {
+if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCanvas && codeForm && codeInput && notice && lock && waiting && approvals && dropZone && pickBtn && fileInput && fileList && enterBtn && enterSheet && enterCancel && codeError && otp && linkDone && shareBtn && timerLabel && syncLabel && copyBtn && clearBtn && toastBox && dropOverlay && app) {
   status.textContent = "connecting...";
   let peers = 1;
   let rid = "";
@@ -132,16 +163,28 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
   let hashInfo = parseHash();
   const approvalBoxes = new Map<string, { box: HTMLElement; timer: number }>();
 
-  const say = (msg: string) => {
-    notice.textContent = msg;
+  // errors and short notices show as a toast; say("") clears it
+  const toast = new Toast(toastBox, notice, toastBox.querySelector("use"));
+  const say = (msg: string) => toast.show(msg, false);
+  const ok = (msg: string) => toast.show(msg, true);
+  let lastSync = 0; // when text last went out or came in, ms; 0 = never
+  let lastLink = ""; // the link the open Link device sheet shows
+  const sheets = new Sheets(app, [panel, enterSheet, waiting, approvals]);
+  const paintSync = () => {
+    syncLabel.textContent = lastSync ? (Date.now() - lastSync < 60_000 ? "Synced just now" : `Synced ${formatAgo(Date.now() - lastSync)}`) : "Not synced yet";
   };
+  const markSynced = () => {
+    lastSync = Date.now();
+    paintSync();
+  };
+  window.setInterval(paintSync, 30_000);
 
   const share = new FileShare({
     zone: dropZone,
     pick: pickBtn,
     input: fileInput,
     list: fileList,
-    progress: uploadBar,
+    overlay: dropOverlay,
     say,
   });
 
@@ -156,7 +199,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
   };
 
   const refreshStatus = (connected: boolean) => {
-    setStatus(status, connected, peers, linked);
+    setStatus(status, connected, peers, linked, dot);
     leaveBtn.hidden = !linked;
   };
 
@@ -225,7 +268,10 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
         stopCountdown();
         if (!panel!.hidden) {
           codeEl!.textContent = m.data;
-          timerEl!.textContent = "";
+          codeEl!.classList.add("error");
+          setTimerText("", "");
+          lastLink = "";
+          shareBtn!.disabled = true;
         }
       }
     },
@@ -236,6 +282,8 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
     roomKey = key;
     share.setKey(key);
     clip!.readOnly = key === null;
+    copyBtn!.disabled = key === null;
+    clearBtn!.disabled = key === null;
     setLock(lock!, key !== null);
   }
 
@@ -246,8 +294,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
     }
     requesting = null;
     confirming = false;
-    waiting!.hidden = true;
-    waiting!.replaceChildren();
+    hideSheetRoot(waiting!);
     approvalBoxes.forEach((b) => {
       window.clearTimeout(b.timer);
       b.box.remove();
@@ -270,6 +317,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
       lastTs = msg.ts;
       pending = null;
       setText(clip!, msg.t);
+      markSynced();
     } catch {
       say("could not decrypt a message from another device");
     }
@@ -320,8 +368,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
     if (plan === "none") return;
     if (plan === "wait") {
       if (keyReady && peersKnown && linked && roomKey === null) {
-        waiting!.hidden = false;
-        waiting!.textContent = "Waiting for a device that has the key. Open this room on one of your devices, or scan its QR link.";
+        renderNoKey(waiting!);
       }
       return;
     }
@@ -341,8 +388,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
       void seekKey();
     }, REQUEST_TTL_MS);
     requesting = { req, timer, offerer: "", offerPub: "", queue: new OfferQueue(5), advance: undefined };
-    waiting!.hidden = false;
-    waiting!.textContent = "Waiting for approval. Approve this device on one that is already in.";
+    renderWaiting(waiting!, null);
     socket.send({ type: "key-request", from: "", data: commit });
   }
 
@@ -409,7 +455,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
   async function tryNextOffer(cur: NonNullable<typeof requesting>): Promise<void> {
     const o = cur.queue.next();
     if (!o) {
-      waiting!.textContent = "Waiting for approval. Approve this device on one that is already in.";
+      renderWaiting(waiting!, null);
       return;
     }
     cur.offerer = o.from;
@@ -425,8 +471,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
     }
     if (my !== epoch || roomKey || requesting !== cur || confirming) return;
     cur.offerPub = o.pub;
-    waiting!.hidden = false;
-    waiting!.textContent = `Waiting for approval - code ${code}`;
+    renderWaiting(waiting!, code);
     socket.send({ type: "key-reveal", from: "", to: o.from, data: cur.req.pub });
     window.clearTimeout(cur.advance);
     cur.advance = window.setTimeout(() => {
@@ -462,29 +507,25 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
       box.remove();
       if (approvalBoxes.get(from)?.box === box) approvalBoxes.delete(from);
     };
-    const box = promptBox(`A device wants to join - code ${code}`, [
-      [
-        "Approve",
-        async () => {
-          done();
-          try {
-            const g = await makeGrant(key, rid, pubR, o.mine);
-            socket.send({ type: "key-grant", from: "", to: from, data: g.data });
-            gate.approve();
-          } catch {
-            gate.deny();
-            say("could not approve that device");
-          }
-        },
-      ],
-      [
-        "Deny",
-        () => {
-          done();
+    const box = approveSheet(
+      code,
+      async () => {
+        done();
+        try {
+          const g = await makeGrant(key, rid, pubR, o.mine);
+          socket.send({ type: "key-grant", from: "", to: from, data: g.data });
+          gate.approve();
+          ok("Device approved");
+        } catch {
           gate.deny();
-        },
-      ],
-    ]);
+          say("could not approve that device");
+        }
+      },
+      () => {
+        done();
+        gate.deny();
+      },
+    );
     const timer = window.setTimeout(() => {
       done();
       gate.deny();
@@ -514,8 +555,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
         confirming = false;
         window.clearTimeout(cur.advance);
         requesting = null;
-        waiting!.hidden = true;
-        waiting!.replaceChildren();
+        hideSheetRoot(waiting!);
         void seekKey();
       };
       const join = async () => {
@@ -531,11 +571,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
           if (active()) retry();
         }
       };
-      waiting!.hidden = false;
-      waiting!.replaceChildren(promptBox(`Same code on the other screen? ${opened.code}`, [
-        ["Yes, join", () => void join()],
-        ["No", retry],
-      ]));
+      renderConfirm(waiting!, opened.code, () => void join(), retry);
       shown = true;
     } catch {
       // a grant that does not open is dropped; the request stays as it was
@@ -550,38 +586,71 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
     countdown = undefined;
   }
 
+  function setTimerText(label: string, value: string): void {
+    timerLabel!.textContent = label;
+    timerEl!.textContent = value;
+  }
+
+  function closeLink(): void {
+    panel!.hidden = true;
+    stopCountdown();
+  }
+
   async function showCode(code: string): Promise<void> {
     stopCountdown();
     const token = codeToken.next();
+    codeEl!.classList.remove("error");
     codeEl!.textContent = formatCode(code);
     const k = roomKey ? `&k=${await exportRoomKey(roomKey)}` : "";
     // a newer reply or a closed panel makes this one stale
     if (!codeToken.valid(token)) return;
-    drawQR(qrCanvas!, `${location.origin}/#room=${rid}${k}`);
+    lastLink = `${location.origin}/#room=${rid}${k}`;
+    shareBtn!.disabled = false;
+    drawQR(qrCanvas!, lastLink);
     const end = Date.now() + CODE_TTL_MS;
     const tick = () => {
       const left = end - Date.now();
       if (left <= 0) {
         stopCountdown();
-        timerEl!.textContent = "expired";
+        setTimerText("", "Code expired");
         return;
       }
-      timerEl!.textContent = formatCountdown(left);
+      setTimerText("Code expires in", formatCountdown(left));
     };
     tick();
     countdown = window.setInterval(tick, 1000);
   }
 
-  linkBtn.addEventListener("click", () => {
-    if (!panel.hidden) {
-      panel.hidden = true;
-      stopCountdown();
-      return;
-    }
-    panel.hidden = false;
-    codeEl.textContent = "...";
-    timerEl.textContent = "";
+  function openLink(): void {
+    codeEl!.classList.remove("error");
+    codeEl!.textContent = "...";
+    setTimerText("", "");
+    lastLink = "";
+    shareBtn!.disabled = true;
+    panel!.hidden = false;
     socket.send({ type: "pair-create", from: "", data: "" });
+  }
+
+  linkBtn.addEventListener("click", () => {
+    if (!panel.hidden) closeLink();
+    else openLink();
+  });
+  linkDone.addEventListener("click", closeLink);
+  sheets.dismissible(panel, { can: () => true, dismiss: closeLink });
+
+  shareBtn.addEventListener("click", async () => {
+    if (!lastLink) return;
+    if (typeof navigator.share === "function") {
+      try {
+        await navigator.share({ url: lastLink });
+        return;
+      } catch (err) {
+        // the user closing the share menu is not an error
+        if (err instanceof DOMException && err.name === "AbortError") return;
+      }
+    }
+    if (await copyText(lastLink)) ok("Link copied");
+    else say("could not copy the link");
   });
 
   leaveBtn.addEventListener("click", () => {
@@ -593,43 +662,98 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
     incoming = null;
     pending = null;
     lastTs = 0;
+    lastSync = 0;
+    paintSync();
     setText(clip, "");
     history.replaceState(null, "", location.pathname + location.search);
     linked = false;
     joiningCode = false;
     socket.query = "";
-    panel.hidden = true;
-    stopCountdown();
+    closeLink();
     say("");
     socket.reconnect();
   });
 
+  // waiting sheet: Esc or a click outside hides it; the confirm step stays
+  sheets.dismissible(waiting, { can: () => !confirming, dismiss: () => hideSheetRoot(waiting) });
+
+  // ---- enter code sheet ----
+  const boxes = Array.from(otp.querySelectorAll<HTMLElement>(".box"));
+  const paintBoxes = () => {
+    const v = codeInput.value;
+    const focused = document.activeElement === codeInput;
+    boxes.forEach((b, i) => {
+      b.textContent = v[i] ?? "";
+      b.classList.toggle("cur", focused && i === Math.min(v.length, boxes.length - 1));
+    });
+  };
+  const setCodeError = (msg: string) => {
+    codeError.textContent = msg;
+  };
+  const closeEnter = () => {
+    enterSheet.hidden = true;
+    codeInput.value = "";
+    setCodeError("");
+    paintBoxes();
+  };
+  const toEnd = () => codeInput.setSelectionRange(codeInput.value.length, codeInput.value.length);
+  codeInput.addEventListener("input", () => {
+    const clean = cleanCode(codeInput.value);
+    if (clean !== codeInput.value) codeInput.value = clean;
+    setCodeError("");
+    paintBoxes();
+  });
+  for (const t of ["focus", "blur", "click", "select"]) codeInput.addEventListener(t, () => {
+    if (t !== "blur") toEnd();
+    paintBoxes();
+  });
+  enterBtn.addEventListener("click", () => {
+    setCodeError("");
+    enterSheet.hidden = false;
+    paintBoxes();
+  });
+  enterCancel.addEventListener("click", closeEnter);
+  sheets.dismissible(enterSheet, { can: () => true, dismiss: closeEnter });
+
+  let joinBusy = false;
   codeForm.addEventListener("submit", async (ev) => {
     ev.preventDefault();
-    const code = codeInput.value.trim();
-    if (!code) return;
+    if (joinBusy) return;
+    const clean = cleanCode(codeInput.value);
+    if (!clean) {
+      setCodeError("Type the 8-character code first.");
+      return;
+    }
+    if (clean.length !== 8) {
+      setCodeError("A code has 8 characters.");
+      return;
+    }
+    const code = formatCode(clean);
     say("");
     // a plain request tells us why a code is refused, which a failed
     // WebSocket handshake hides; it does not use up the code
     const q = `code=${encodeURIComponent(code)}`;
     let resp: Response;
+    joinBusy = true;
     try {
       resp = await fetch(`/ws?${q}`);
     } catch {
-      say("could not reach the server");
+      setCodeError("could not reach the server");
       return;
+    } finally {
+      joinBusy = false;
     }
     if (resp.status === 404) {
-      say("code not found or expired");
+      setCodeError("code not found or expired");
     } else if (resp.status === 429) {
-      say("too many tries, wait a minute");
+      setCodeError("too many tries, wait a minute");
     } else if (resp.status === 204) {
-      codeInput.value = "";
+      closeEnter();
       joiningCode = true;
       socket.query = q;
       socket.reconnect();
     } else {
-      say("could not join, try again");
+      setCodeError("could not join, try again");
     }
   });
 
@@ -641,6 +765,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
   }
   refreshStatus(false);
   status.textContent = "connecting...";
+  paintSync();
 
   // sends the newest unsent edit; keeps it when the socket or key is not ready
   async function flushPending(): Promise<void> {
@@ -660,6 +785,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
     if (!socket.send({ type: "text", from: "", data })) return;
     pending = null;
     lastTs = Math.max(lastTs, p.ts);
+    markSynced();
   }
 
   const sendText = debounce(() => {
@@ -677,5 +803,16 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
     sendText();
   };
   clip.addEventListener("input", onInput);
+
+  copyBtn.addEventListener("click", async () => {
+    if (await copyText(clip.value)) ok("Copied");
+    else say("could not copy the text");
+  });
+  clearBtn.addEventListener("click", () => {
+    if (!roomKey) return;
+    clip.value = "";
+    onInput();
+    clip.focus();
+  });
   socket.connect();
 }
