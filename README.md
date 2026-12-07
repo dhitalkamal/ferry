@@ -31,7 +31,8 @@ The page uses WebCrypto, which browsers only allow on `localhost` or HTTPS. For 
 | `-addr` | `:8080` | Address to listen on. |
 | `-trust-proxy` | `false` | Take the client IP from the last `X-Forwarded-For` entry. Turn on only behind your own reverse proxy. |
 | `-data-dir` | empty (a new temp folder, removed on exit) | Folder for uploaded ciphertext. Old blobs in it are deleted at start. |
-| `-max-storage` | `2G` | Cap on all stored uploads together. Accepts a size like `512M` or `2G`. Uploads over the cap get 507. At most 1000 rooms may hold files. |
+| `-max-storage` | `50G` | Cap on all stored uploads together. Accepts a size like `512M` or `50G`. Uploads over the cap get 507. At most 1000 rooms may hold files. |
+| `-max-file` | `10G` | Largest single file (plaintext). Accepts a size like `512M` or `10G`. A larger file gets 413. |
 
 ## Hosting
 
@@ -46,7 +47,7 @@ clip.example.com {
 Start ferry with `-trust-proxy` so rooms follow the visitor's address, not the proxy's. Bind it to the loopback address so nobody can reach it without the proxy and spoof `X-Forwarded-For`:
 
 ```sh
-./bin/ferry -addr 127.0.0.1:8080 -trust-proxy -max-storage 2G
+./bin/ferry -addr 127.0.0.1:8080 -trust-proxy -max-storage 50G
 ```
 
 systemd unit, `/etc/systemd/system/ferry.service`:
@@ -69,7 +70,9 @@ WantedBy=multi-user.target
 
 Publish only an A record (IPv4) for the domain. A phone on IPv6 and a laptop on IPv4 behind the same router reach the server with different addresses, so they would land in different network rooms. Without an AAAA record, every device connects over IPv4.
 
-Server limits for public use: uploads only go to rooms with a connected device, uploads need a `Content-Length`, 20 WebSockets per network, 5 pairing codes per room per minute (the page shows "too many codes, wait a minute"), 4 uploads in flight per network. The 20-WebSocket limit is per network, not per person, so a big office behind one IP can hit it. Stop the service with SIGTERM: clients get a close frame and the temp folder is removed.
+A host behind Cloudflare (or any proxy that caps a request body at 100 MB) works, because the page sends and fetches files in 8 MiB chunks and no request is larger than that.
+
+Server limits for public use: uploads and chunks only go to rooms with a connected device, every chunk needs a `Content-Length`, 20 WebSockets per network, 5 pairing codes per room per minute (the page shows "too many codes, wait a minute"), 4 open uploads per network, 20 GiB reserved by one network's open uploads, 8 chunk bodies at once per network and 16 on the server, 200 open uploads on the server (503 beyond), and a session that lives at most 12 hours. The 20-WebSocket limit is per network, not per person, so a big office behind one IP can hit it. Stop the service with SIGTERM: clients get a close frame and the temp folder is removed.
 
 ## Make targets
 
@@ -98,7 +101,7 @@ While a device is in its home room it keeps a second, quiet connection to the ne
 
 To forget: open the Devices sheet (tap the device count) and press "Forget this device". That deletes the home, all room keys and the history, then reloads into the network room. Clearing site data does the same. Joining another room by code or QR link asks first, because it replaces the home.
 
-Other buttons on the clipboard bar: Paste reads your system clipboard (the browser may ask permission; if it refuses, long-press the box and paste), and History restores an earlier text. Images up to 10 MB show a small preview in the file list; tap it for the full image.
+Other buttons on the clipboard bar: Paste reads your system clipboard (the browser may ask permission; if it refuses, long-press the box and paste), and History restores an earlier text. Images up to 8 MiB show a small preview in the file list; tap it for the full image.
 
 ## Device names
 
@@ -139,4 +142,4 @@ Known limits:
 - A stranger in the same network room can slow down a join: it can answer first and never grant, so the new device waits up to 20 seconds per such offer, and a fake request can keep a holder busy for 30 seconds. Pairing by QR link avoids the exchange entirely.
 - The 4-digit confirm code is short. A malicious server gets one guess per join attempt, about 1 in 10,000, and you may see a failed join. A server can also replay an old text after you reload the page, because the newest-timestamp check lives in memory.
 - State is in memory. A restart forgets rooms, codes and the file list, and clears uploaded files. Browsers keep their keys and their home room in `localStorage`. Anyone who can read that storage (a shared computer, a browser extension) has the key, so use "Forget this device" on a computer that is not yours.
-- Files expire after 24 hours. Limits: 25 MiB per file, 20 files and 100 MiB per room. Text is capped at 64 KiB.
+- Files expire after 24 hours. Limits: 10 GB per file, 20 files and 20 GB per room, 50 GB per server (flags `-max-file` and `-max-storage`). Text is capped at 64 KiB.

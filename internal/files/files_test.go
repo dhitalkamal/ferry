@@ -63,6 +63,8 @@ func newEnv(t *testing.T) *env {
 	}
 	e := &env{t: t, store: st, dir: dir, clock: clk, offline: map[string]bool{}}
 	st.freeSpace = func(string) (int64, error) { return 1 << 40, nil }
+	// most tests use tiny files; TestSizeBelowOneSealedChunkIs400 uses the real minimum
+	st.minSize = 1
 	st.Live = func(rid string) bool {
 		e.mu.Lock()
 		defer e.mu.Unlock()
@@ -1178,5 +1180,273 @@ func TestOldPostFilesRouteIsGone(t *testing.T) {
 	resp := e.do("POST", "/api/rooms/"+ridA+"/files", strings.NewReader("x"), map[string]string{"X-Meta": meta})
 	if resp.StatusCode != http.StatusNotFound && resp.StatusCode != http.StatusMethodNotAllowed {
 		t.Errorf("status = %d, want 404 or 405", resp.StatusCode)
+	}
+}
+
+func TestSizeBelowOneSealedChunkIs400(t *testing.T) {
+	e := newEnv(t)
+	e.store.minSize = chunkOverhead // the real minimum, which newEnv lowers
+	if r := e.create(ridA, chunkOverhead-1, sc, meta); r.StatusCode != http.StatusBadRequest {
+		t.Errorf("size 27 = %d, want 400", r.StatusCode)
+	}
+	if r := e.create(ridA, chunkOverhead, sc, meta); r.StatusCode != http.StatusCreated {
+		t.Errorf("size 28 = %d, want 201", r.StatusCode)
+	}
+	if n, _ := e.pendingState(); n != 1 {
+		t.Errorf("pending = %d, a refused create must not reserve", n)
+	}
+}
+
+func TestDefaultMinSizeIs28(t *testing.T) {
+	st, err := New(t.TempDir(), time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.minSize != 28 {
+		t.Errorf("minSize = %d, want 28", st.minSize)
+	}
+}
+
+func TestSessionsOnTheServerAreLimited(t *testing.T) {
+	e := newEnv(t)
+	e.store.MaxSessions = 2
+	a := e.mustCreate(ridA, 30)
+	e.mustCreate(ridB, 30)
+	r := e.create(ridA, 30, sc, meta)
+	if r.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("third create = %d, want 503", r.StatusCode)
+	}
+	if b, _ := io.ReadAll(r.Body); !strings.Contains(string(b), "server busy, try again later") {
+		t.Errorf("body = %q", b)
+	}
+	if n, _ := e.pendingState(); n != 2 {
+		t.Errorf("pending = %d, a refused create must not reserve", n)
+	}
+	e.do("DELETE", "/api/rooms/"+ridA+"/uploads/"+a, nil, nil)
+	e.mustCreate(ridA, 30)
+}
+
+func TestSessionCountDefaultIs200(t *testing.T) {
+	st, err := New(t.TempDir(), time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.MaxSessions != 200 || st.MaxBodies != 16 || st.UploadMaxAge != 12*time.Hour ||
+		st.MaxReservedPerKey != 20<<30 || st.ChunkTimeout != 5*time.Minute {
+		t.Errorf("defaults = %d %d %v %d %v", st.MaxSessions, st.MaxBodies, st.UploadMaxAge, st.MaxReservedPerKey, st.ChunkTimeout)
+	}
+}
+
+func TestReservedBytesPerKeyAreCapped(t *testing.T) {
+	e := newEnv(t)
+	e.store.KeyOf = func(r *http.Request) string { return r.Header.Get("X-Key") }
+	e.store.MaxReservedPerKey = 100
+	e.store.MaxUploadsPerKey = 10
+	mk := func(rid, key string, size int) *http.Response {
+		body := fmt.Sprintf(`{"size":%d,"chunk":%d,"meta":"YQ"}`, size, sc)
+		return e.do("POST", "/api/rooms/"+rid+"/uploads", strings.NewReader(body), map[string]string{"X-Key": key})
+	}
+	first := mk(ridA, "k", 60)
+	if first.StatusCode != http.StatusCreated {
+		t.Fatalf("first = %d", first.StatusCode)
+	}
+	var out struct{ ID string }
+	json.NewDecoder(first.Body).Decode(&out)
+	r := mk(ridA, "k", 41)
+	if r.StatusCode != http.StatusInsufficientStorage {
+		t.Fatalf("over the cap = %d, want 507", r.StatusCode)
+	}
+	if b, _ := io.ReadAll(r.Body); !strings.Contains(string(b), "too much reserved by this network") {
+		t.Errorf("body = %q", b)
+	}
+	if r := mk(ridB, "other", 100); r.StatusCode != http.StatusCreated {
+		t.Errorf("other network = %d, want 201", r.StatusCode)
+	}
+	if r := mk(ridA, "k", 40); r.StatusCode != http.StatusCreated {
+		t.Errorf("exactly at the cap = %d, want 201", r.StatusCode)
+	}
+	// a cancel gives the bytes back
+	e.do("DELETE", "/api/rooms/"+ridA+"/uploads/"+out.ID, nil, nil)
+	if r := mk(ridA, "k", 60); r.StatusCode != http.StatusCreated {
+		t.Errorf("after a cancel = %d, want 201", r.StatusCode)
+	}
+}
+
+func TestReservedBytesAreReleasedWhenAnUploadFinishes(t *testing.T) {
+	e := newEnv(t)
+	e.store.KeyOf = func(r *http.Request) string { return "k" }
+	e.store.MaxReservedPerKey = 50
+	e.mustUpload(ridA, make([]byte, 50))
+	e.mustUpload(ridA, make([]byte, 50))
+	e.store.mu.Lock()
+	left := len(e.store.reserved)
+	e.store.mu.Unlock()
+	if left != 0 {
+		t.Errorf("reserved map has %d entries after the uploads finished", left)
+	}
+}
+
+func TestSessionHasAHardLifetime(t *testing.T) {
+	e := newEnv(t)
+	e.store.UploadIdle = time.Hour
+	e.store.UploadMaxAge = 3 * time.Hour
+	uid := e.mustCreate(ridA, 2*sc)
+	for i := 0; i < 5; i++ {
+		e.clock.advance(35 * time.Minute)
+		e.mustPut(ridA, uid, 0, make([]byte, sc)) // always active
+		e.store.Sweep()
+		if s, _, _ := e.state(); s != 1 && i < 4 {
+			t.Fatalf("session dropped after %d min, before its lifetime", 35*(i+1))
+		}
+	}
+	// 5 x 35 min is 175 min: still alive
+	if s, _, _ := e.state(); s != 1 {
+		t.Fatal("session dropped before 3 h")
+	}
+	e.clock.advance(10 * time.Minute)
+	e.mustPut(ridA, uid, 1, make([]byte, sc))
+	e.store.Sweep()
+	if s, _, _ := e.state(); s != 0 {
+		t.Error("an active session outlived its hard lifetime")
+	}
+	if n, b := e.pendingState(); n != 0 || b != 0 {
+		t.Errorf("pending = %d, %d after the sweep", n, b)
+	}
+	if names := e.onDisk(); len(names) != 0 {
+		t.Errorf("data dir = %v, want empty", names)
+	}
+}
+
+func TestChunkPutNeedsALiveRoom(t *testing.T) {
+	e := newEnv(t)
+	uid := e.mustCreate(ridA, 8)
+	e.setOffline(ridA, true)
+	r := e.put(ridA, uid, 0, make([]byte, 8))
+	if r.StatusCode != http.StatusNotFound {
+		t.Fatalf("put to an empty room = %d, want 404", r.StatusCode)
+	}
+	if b, _ := io.ReadAll(r.Body); !strings.Contains(string(b), "no such room") {
+		t.Errorf("body = %q", b)
+	}
+	e.setOffline(ridA, false)
+	if got := e.have(ridA, uid); len(got) != 0 {
+		t.Errorf("have = %v, want none", got)
+	}
+	e.mustPut(ridA, uid, 0, make([]byte, 8))
+}
+
+// holdPut starts a chunk PUT whose body stays open until the returned
+// writer is used.
+func (e *env) holdPut(rid, uid string, n int, size int64, key string) (*io.PipeWriter, chan *http.Response) {
+	pr, pw := io.Pipe()
+	req, _ := http.NewRequest("PUT", fmt.Sprintf("%s/api/rooms/%s/uploads/%s/chunks/%d", e.srv.URL, rid, uid, n), pr)
+	req.ContentLength = size
+	req.Header.Set("X-Key", key)
+	ch := make(chan *http.Response, 1)
+	go func() {
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			resp = nil
+		}
+		ch <- resp
+	}()
+	return pw, ch
+}
+
+func TestChunkBodiesOnTheServerAreLimited(t *testing.T) {
+	e := newEnv(t)
+	e.store.KeyOf = func(r *http.Request) string { return r.Header.Get("X-Key") }
+	e.store.MaxBodies = 2
+	e.store.MaxBodiesPerKey = 8
+	e.store.MaxUploadsPerKey = 10
+	uid := e.mustCreate(ridA, 4*sc)
+	pw1, d1 := e.holdPut(ridA, uid, 0, sc, "k1")
+	pw2, d2 := e.holdPut(ridA, uid, 1, sc, "k2")
+	e.waitState(func(_, _, bodies int) bool { return bodies == 2 })
+	r := e.do("PUT", fmt.Sprintf("/api/rooms/%s/uploads/%s/chunks/2", ridA, uid), bytes.NewReader(make([]byte, sc)), map[string]string{"X-Key": "k3"})
+	if r.StatusCode != http.StatusTooManyRequests {
+		t.Errorf("third body from a third network = %d, want 429", r.StatusCode)
+	}
+	pw1.Write(make([]byte, sc))
+	pw1.Close()
+	pw2.Write(make([]byte, sc))
+	pw2.Close()
+	for _, d := range []chan *http.Response{d1, d2} {
+		if resp := <-d; resp == nil || resp.StatusCode != http.StatusNoContent {
+			t.Errorf("held put = %v, want 204", resp)
+		}
+	}
+	e.waitState(func(_, _, bodies int) bool { return bodies == 0 })
+	e.store.mu.Lock()
+	all := e.store.bodiesAll
+	e.store.mu.Unlock()
+	if all != 0 {
+		t.Errorf("bodiesAll = %d after the bodies ended, want 0", all)
+	}
+	e.mustPut(ridA, uid, 2, make([]byte, sc))
+}
+
+func TestSlowChunkHitsTheHardDeadline(t *testing.T) {
+	e := newEnv(t)
+	e.store.ChunkTimeout = 300 * time.Millisecond
+	uid := e.mustCreate(ridA, sc)
+	pw, done := e.holdPut(ridA, uid, 0, sc, "k")
+	// a trickle keeps the idle deadline alive, so only the hard one can end it
+	stop := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(20 * time.Millisecond):
+				if _, err := pw.Write([]byte{1}); err != nil {
+					return
+				}
+			}
+		}
+	}()
+	var resp *http.Response
+	select {
+	case resp = <-done:
+	case <-time.After(5 * time.Second):
+		close(stop)
+		t.Fatal("a slow chunk was never cut off")
+	}
+	close(stop)
+	pw.Close()
+	if resp == nil || resp.StatusCode != http.StatusRequestTimeout {
+		t.Fatalf("slow chunk = %v, want 408", resp)
+	}
+	resp.Body.Close()
+	if got := e.have(ridA, uid); len(got) != 0 {
+		t.Errorf("have = %v, want none", got)
+	}
+	e.waitState(func(_, _, bodies int) bool { return bodies == 0 })
+	e.mustPut(ridA, uid, 0, make([]byte, sc))
+}
+
+func TestFailedRenameClosesTheSession(t *testing.T) {
+	e := newEnv(t)
+	e.store.KeyOf = func(r *http.Request) string { return "k" }
+	e.store.rename = func(from, to string) error { return errors.New("disk on fire") }
+	uid := e.mustCreate(ridA, 8)
+	e.mustPut(ridA, uid, 0, make([]byte, 8))
+	if r := e.done(ridA, uid); r.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("done = %d, want 500", r.StatusCode)
+	}
+	if s, k, _ := e.state(); s != 0 || k != 0 {
+		t.Errorf("sessions = %d, slots = %d after a failed rename", s, k)
+	}
+	if n, b := e.pendingState(); n != 0 || b != 0 {
+		t.Errorf("pending = %d, %d after a failed rename", n, b)
+	}
+	if names := e.onDisk(); len(names) != 0 {
+		t.Errorf("data dir = %v, want empty", names)
+	}
+	if r := e.done(ridA, uid); r.StatusCode != http.StatusNotFound {
+		t.Errorf("retry = %d, want 404 (the session is closed)", r.StatusCode)
+	}
+	if len(e.store.List(ridA)) != 0 || len(e.gotEvents()) != 0 {
+		t.Error("a file or event appeared for a failed upload")
 	}
 }

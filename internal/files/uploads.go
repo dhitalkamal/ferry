@@ -2,6 +2,7 @@ package files
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -21,7 +22,8 @@ const (
 	minChunk = 64<<10 + 28
 	maxChunk = 16<<20 + 28
 	// diskMargin is kept free on top of every new upload.
-	diskMargin = 1 << 30
+	chunkOverhead = 28
+	diskMargin    = 1 << 30
 	// idleWait is how long a transfer may make no progress.
 	idleWait = 60 * time.Second
 )
@@ -31,6 +33,7 @@ type session struct {
 	id, rid, meta string
 	key           string
 	hasKey        bool
+	created       time.Time
 	size, chunk   int64
 	count         int
 	path          string
@@ -77,8 +80,18 @@ func freeSpace(dir string) (int64, error) {
 func (s *Store) claimLocked(uid string, se *session) {
 	delete(s.sessions, uid)
 	s.release(se.rid, se.size)
+	s.unkeyLocked(se)
+}
+
+// unkeyLocked gives back what a session holds against its key and the
+// server-wide session count. Call with s.mu held.
+func (s *Store) unkeyLocked(se *session) {
+	s.openCount--
 	if se.hasKey {
 		drop(s.uploads, se.key)
+		if s.reserved[se.key] -= se.size; s.reserved[se.key] <= 0 {
+			delete(s.reserved, se.key)
+		}
 	}
 }
 
@@ -112,7 +125,8 @@ func (s *Store) createUpload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad meta", http.StatusBadRequest)
 		return
 	}
-	if req.Chunk < minChunk || req.Chunk > maxChunk || req.Size < 1 {
+	// an empty file is one sealed empty chunk, so 28 bytes is the least
+	if req.Chunk < minChunk || req.Chunk > maxChunk || req.Size < s.minSize {
 		http.Error(w, "bad size or chunk", http.StatusBadRequest)
 		return
 	}
@@ -130,34 +144,45 @@ func (s *Store) createUpload(w http.ResponseWriter, r *http.Request) {
 		count: int((req.Size + req.Chunk - 1) / req.Chunk),
 	}
 	se.have = make([]bool, se.count)
-	se.last.Store(s.now().UnixNano())
+	se.created = s.now()
+	se.last.Store(se.created.UnixNano())
 
 	if s.KeyOf != nil {
 		se.key, se.hasKey = s.KeyOf(r), true
 	}
 	s.mu.Lock()
-	if se.hasKey && !acquire(s.uploads, se.key, s.MaxUploadsPerKey) {
+	switch {
+	case s.openCount >= s.MaxSessions:
+		s.mu.Unlock()
+		http.Error(w, "server busy, try again later", http.StatusServiceUnavailable)
+		return
+	case se.hasKey && s.uploads[se.key] >= s.MaxUploadsPerKey:
 		s.mu.Unlock()
 		http.Error(w, "too many uploads at once", http.StatusTooManyRequests)
 		return
+	case se.hasKey && s.reserved[se.key]+se.size > s.MaxReservedPerKey:
+		s.mu.Unlock()
+		http.Error(w, "too much reserved by this network", http.StatusInsufficientStorage)
+		return
+	}
+	s.openCount++
+	if se.hasKey {
+		s.uploads[se.key]++
+		s.reserved[se.key] += se.size
 	}
 	s.mu.Unlock()
 	st := s.reserve(rid, se.size)
 	if st != 0 {
-		if se.hasKey {
-			s.mu.Lock()
-			drop(s.uploads, se.key)
-			s.mu.Unlock()
-		}
+		s.mu.Lock()
+		s.unkeyLocked(se)
+		s.mu.Unlock()
 		http.Error(w, "storage is full", st)
 		return
 	}
 	undo := func() {
 		s.mu.Lock()
 		s.release(rid, se.size)
-		if se.hasKey {
-			drop(s.uploads, se.key)
-		}
+		s.unkeyLocked(se)
 		s.mu.Unlock()
 	}
 	f, err := os.CreateTemp(s.dir, tmpPrefix)
@@ -177,17 +202,26 @@ func (s *Store) createUpload(w http.ResponseWriter, r *http.Request) {
 }
 
 // idleReader pushes the read deadline out whenever bytes arrive.
+// It never pushes past hard, the end of the whole transfer.
 type idleReader struct {
 	io.Reader
-	set func(time.Time) error
+	set  func(time.Time) error
+	hard time.Time
 }
 
 func (r idleReader) Read(p []byte) (int, error) {
 	n, err := r.Reader.Read(p)
 	if n > 0 {
-		_ = r.set(time.Now().Add(idleWait))
+		_ = r.set(earlier(time.Now().Add(idleWait), r.hard))
 	}
 	return n, err
+}
+
+func earlier(a, b time.Time) time.Time {
+	if b.Before(a) {
+		return b
+	}
+	return a
 }
 
 // idleWriter does the same for the write deadline of a download.
@@ -213,6 +247,11 @@ func (w idleWriter) Write(p []byte) (int, error) {
 func (w idleWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (s *Store) putChunk(w http.ResponseWriter, r *http.Request) {
+	// Live takes the hub lock, so it is called before any lock of ours
+	if s.Live == nil || !s.Live(r.PathValue("rid")) {
+		http.Error(w, "no such room", http.StatusNotFound)
+		return
+	}
 	se := s.session(r)
 	if se == nil {
 		http.Error(w, "no such upload", http.StatusNotFound)
@@ -235,22 +274,28 @@ func (s *Store) putChunk(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "chunk too short", http.StatusBadRequest)
 		return
 	}
-	if s.KeyOf != nil {
-		key := s.KeyOf(r)
-		if !s.acquireBody(key) {
-			http.Error(w, "too many chunks at once", http.StatusTooManyRequests)
-			return
-		}
-		defer s.releaseBody(key)
+	key, hasKey := "", s.KeyOf != nil
+	if hasKey {
+		key = s.KeyOf(r)
 	}
+	if !s.acquireBody(key, hasKey) {
+		http.Error(w, "too many chunks at once", http.StatusTooManyRequests)
+		return
+	}
+	defer s.releaseBody(key, hasKey)
 	se.last.Store(s.now().UnixNano())
 	set := http.NewResponseController(w).SetReadDeadline
-	_ = set(time.Now().Add(idleWait))
+	hard := time.Now().Add(s.ChunkTimeout)
+	_ = set(earlier(time.Now().Add(idleWait), hard))
 	// the whole chunk is read before the session lock is taken, so a slow
 	// sender cannot hold up done or cancel
 	buf := make([]byte, want)
-	body := idleReader{http.MaxBytesReader(w, r.Body, want), set}
+	body := idleReader{http.MaxBytesReader(w, r.Body, want), set, hard}
 	if _, err := io.ReadFull(body, buf); err != nil {
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			http.Error(w, "chunk took too long, send it again", http.StatusRequestTimeout)
+			return
+		}
 		http.Error(w, "chunk body incomplete, send it again", http.StatusBadRequest)
 		return
 	}
@@ -310,6 +355,18 @@ func (s *Store) cancelUpload(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// failFinish ends a session whose file was closed but not stored. Call with
+// se.mu held and s.mu free.
+func (s *Store) failFinish(se *session) {
+	s.mu.Lock()
+	if s.sessions[se.id] == se {
+		s.claimLocked(se.id, se)
+	}
+	s.mu.Unlock()
+	se.closed = true
+	os.Remove(se.path)
+}
+
 func (s *Store) finishUpload(w http.ResponseWriter, r *http.Request) {
 	se := s.session(r)
 	if se == nil {
@@ -341,7 +398,8 @@ func (s *Store) finishUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := se.f.Close(); err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		s.failFinish(se)
+		http.Error(w, "could not store the file, send it again", http.StatusInternalServerError)
 		return
 	}
 	e := Entry{ID: se.id, Meta: se.meta, Size: se.size}
@@ -351,9 +409,13 @@ func (s *Store) finishUpload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "no such upload", http.StatusNotFound)
 		return
 	}
-	if err := os.Rename(se.path, filepath.Join(s.dir, se.id)); err != nil {
+	if err := s.rename(se.path, filepath.Join(s.dir, se.id)); err != nil {
+		// the file is closed, so a retry could never succeed: end the session
+		s.claimLocked(se.id, se)
 		s.mu.Unlock()
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		se.closed = true
+		os.Remove(se.path)
+		http.Error(w, "could not store the file, send it again", http.StatusInternalServerError)
 		return
 	}
 	se.closed = true

@@ -34,8 +34,20 @@ const (
 	// DefaultMaxBodiesPerKey bounds chunk bodies in flight per client key.
 	DefaultMaxBodiesPerKey = 8
 	DefaultUploadIdle      = time.Hour
-	maxMeta                = 2048
-	tmpPrefix              = ".tmp-"
+	// DefaultUploadMaxAge is the hard lifetime of an upload session, however
+	// active it is.
+	DefaultUploadMaxAge = 12 * time.Hour
+	// DefaultMaxReservedPerKey bounds the bytes one network may hold in open
+	// sessions.
+	DefaultMaxReservedPerKey = 20 << 30
+	// DefaultMaxBodies bounds chunk bodies being received across all keys.
+	DefaultMaxBodies = 16
+	// DefaultChunkTimeout is the hard deadline for receiving one chunk.
+	DefaultChunkTimeout = 5 * time.Minute
+	// DefaultMaxSessions bounds open upload sessions on the whole server.
+	DefaultMaxSessions = 200
+	maxMeta            = 2048
+	tmpPrefix          = ".tmp-"
 )
 
 var (
@@ -88,6 +100,20 @@ type Store struct {
 	// drops it.
 	UploadIdle time.Duration
 
+	// UploadMaxAge is the hard lifetime of a session from its creation.
+	UploadMaxAge time.Duration
+
+	// MaxReservedPerKey caps the bytes held by open sessions of one client
+	// key, MaxBodies the chunk bodies received at once on the whole server,
+	// MaxSessions the open sessions on the whole server.
+	MaxReservedPerKey int64
+	MaxBodies         int
+	MaxSessions       int
+
+	// ChunkTimeout is the hard deadline for receiving one chunk body, on top
+	// of the idle deadline.
+	ChunkTimeout time.Duration
+
 	// OnEvent is called after a change, with typ "file" (data is the Entry
 	// as JSON) or "file-gone" (data is the id). Set it before serving.
 	OnEvent func(rid, typ, data string)
@@ -97,12 +123,19 @@ type Store struct {
 
 	// freeSpace reports free bytes on the data dir; tests replace it.
 	freeSpace func(dir string) (int64, error)
+	// rename moves a finished upload into place; tests replace it.
+	rename func(from, to string) error
+	// minSize is the least size of a session; tests lower it to use tiny files.
+	minSize int64
 
-	mu       sync.Mutex
-	rooms    map[string]*roomFiles
-	uploads  map[string]int // client key -> open upload sessions
-	bodies   map[string]int // client key -> chunk bodies being read
-	sessions map[string]*session
+	mu        sync.Mutex
+	rooms     map[string]*roomFiles
+	uploads   map[string]int   // client key -> open upload sessions
+	bodies    map[string]int   // client key -> chunk bodies being read
+	reserved  map[string]int64 // client key -> bytes held by open sessions
+	bodiesAll int              // chunk bodies being read, all keys
+	openCount int              // sessions open or being created
+	sessions  map[string]*session
 }
 
 // New prepares dir and empties it of blobs from an earlier run: the index
@@ -126,22 +159,30 @@ func New(dir string, now func() time.Time) (*Store, error) {
 		}
 	}
 	return &Store{
-		MaxFile:          DefaultMaxFile,
-		MaxFiles:         DefaultMaxFiles,
-		MaxTotal:         DefaultMaxTotal,
-		TTL:              DefaultTTL,
-		MaxStorage:       DefaultMaxStorage,
-		MaxRooms:         DefaultMaxRooms,
-		MaxUploadsPerKey: DefaultMaxUploadsPerKey,
-		MaxBodiesPerKey:  DefaultMaxBodiesPerKey,
-		UploadIdle:       DefaultUploadIdle,
-		freeSpace:        freeSpace,
-		dir:              dir,
-		now:              now,
-		rooms:            map[string]*roomFiles{},
-		uploads:          map[string]int{},
-		bodies:           map[string]int{},
-		sessions:         map[string]*session{},
+		MaxFile:           DefaultMaxFile,
+		MaxFiles:          DefaultMaxFiles,
+		MaxTotal:          DefaultMaxTotal,
+		TTL:               DefaultTTL,
+		MaxStorage:        DefaultMaxStorage,
+		MaxRooms:          DefaultMaxRooms,
+		MaxUploadsPerKey:  DefaultMaxUploadsPerKey,
+		MaxBodiesPerKey:   DefaultMaxBodiesPerKey,
+		UploadIdle:        DefaultUploadIdle,
+		UploadMaxAge:      DefaultUploadMaxAge,
+		MaxReservedPerKey: DefaultMaxReservedPerKey,
+		MaxBodies:         DefaultMaxBodies,
+		MaxSessions:       DefaultMaxSessions,
+		ChunkTimeout:      DefaultChunkTimeout,
+		freeSpace:         freeSpace,
+		rename:            os.Rename,
+		minSize:           chunkOverhead,
+		dir:               dir,
+		now:               now,
+		rooms:             map[string]*roomFiles{},
+		uploads:           map[string]int{},
+		bodies:            map[string]int{},
+		reserved:          map[string]int64{},
+		sessions:          map[string]*session{},
 	}, nil
 }
 
@@ -196,7 +237,7 @@ func (s *Store) Sweep() {
 	s.mu.Lock()
 	var idle []*session
 	for uid, sess := range s.sessions {
-		if now.Sub(time.Unix(0, sess.last.Load())) >= s.UploadIdle {
+		if now.Sub(time.Unix(0, sess.last.Load())) >= s.UploadIdle || now.Sub(sess.created) >= s.UploadMaxAge {
 			idle = append(idle, sess)
 			s.claimLocked(uid, sess)
 		}
@@ -345,16 +386,28 @@ func drop(m map[string]int, key string) {
 	m[key]--
 }
 
-func (s *Store) acquireBody(key string) bool {
+// acquireBody takes a slot for one chunk body: one of MaxBodies on the whole
+// server and, when the request has a client key, one of that key's.
+func (s *Store) acquireBody(key string, hasKey bool) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return acquire(s.bodies, key, s.MaxBodiesPerKey)
+	if s.bodiesAll >= s.MaxBodies {
+		return false
+	}
+	if hasKey && !acquire(s.bodies, key, s.MaxBodiesPerKey) {
+		return false
+	}
+	s.bodiesAll++
+	return true
 }
 
-func (s *Store) releaseBody(key string) {
+func (s *Store) releaseBody(key string, hasKey bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	drop(s.bodies, key)
+	s.bodiesAll--
+	if hasKey {
+		drop(s.bodies, key)
+	}
 }
 
 func (s *Store) lookup(rid, id string) (Entry, bool) {

@@ -4,6 +4,7 @@
 import { DownloadCancelled, chunkStream, contentDisposition, safeFileName, type DownloadProgress } from "./downloader.js";
 import type { FileMeta } from "./crypto.js";
 import { UserError } from "./races.js";
+import { raceStart } from "./resume.js";
 
 export const BLOB_LIMIT = 1024 ** 3;
 export const WORKER_START_MS = 10_000;
@@ -168,12 +169,15 @@ async function saveViaWorker(o: SaveOpts, sw: ServiceWorker): Promise<SaveResult
     [ch.port2],
   );
 
-  let timer: number | undefined;
-  const timeout = new Promise<"timeout">((r) => {
-    timer = window.setTimeout(() => r("timeout"), WORKER_START_MS);
-  });
-  const first = await Promise.race([started.then(() => "started" as const), timeout]);
-  window.clearTimeout(timer);
+  const first = await raceStart(started, done, WORKER_START_MS);
+  if (first === "done") {
+    // cancelled or failed before the worker answered
+    try {
+      return await done;
+    } finally {
+      cleanup();
+    }
+  }
   if (first === "timeout" || expired) {
     // nothing was read yet, so another way can start from scratch
     post({ type: "error", message: "worker did not start" });

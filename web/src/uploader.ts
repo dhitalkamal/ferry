@@ -10,12 +10,20 @@ export class UploadCancelled extends Error {
   }
 }
 
+// the session is gone on the server after an outage
+class SessionGone extends UserError {}
+
 export interface Progress {
   sent: number; // plaintext bytes stored on the server
   total: number;
   bytesPerSec: number;
   etaSec: number; // 0 when unknown
-  state: "sending" | "retrying" | "finishing";
+  state: "sending" | "retrying" | "offline" | "finishing";
+}
+
+export interface UploadResult {
+  id: string;
+  expires: string;
 }
 
 export interface UploadOpts {
@@ -27,6 +35,8 @@ export interface UploadOpts {
   fetch: typeof fetch;
   onProgress?: (p: Progress) => void;
   signal?: AbortSignal;
+  // looks for a file of this room by its fid, to settle a lost "done" reply
+  findFile?: (fid: string) => Promise<UploadResult | null>;
   // test hooks
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
@@ -35,20 +45,29 @@ export interface UploadOpts {
 
 export const MAX_INFLIGHT = 3;
 export const BACKOFF_MS = [500, 1000, 2000, 4000, 8000, 15000];
+// after the fast retries: one try every 15 s, for up to 10 minutes
+export const OFFLINE_RETRY_MS = 15_000;
+export const OFFLINE_TRIES = 40;
 const SPEED_WINDOW_MS = 5000;
 const DONE_ROUNDS = 3;
+
+export const DONE_UNSURE = "the upload may not have finished; check the file list before sending it again";
+export const EXPIRED_OFFLINE = "the upload expired while offline; send it again";
 
 const defaultSleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 function statusMessage(status: number, name: string, atCreate: boolean): string {
   if (status === 413) return `${name} is over 10 GB and was not sent`;
   if (status === 507) return "the room or the server is full; delete a file first";
+  if (status === 503) return "the server is busy; try again later";
   if (status === 429) return "too many uploads at once from this network; wait for one to finish";
   if (status === 404) return atCreate ? "room is gone" : "the upload was lost on the server; try again";
   return `could not upload ${name} (server said ${status})`;
 }
 
-export async function uploadFile(o: UploadOpts): Promise<{ id: string; expires: string }> {
+const ABORTED = Symbol("aborted");
+
+export async function uploadFile(o: UploadOpts): Promise<UploadResult> {
   const { file, key, rid, name, type } = o;
   const sleep = o.sleep ?? defaultSleep;
   const now = o.now ?? Date.now;
@@ -63,9 +82,32 @@ export async function uploadFile(o: UploadOpts): Promise<{ id: string; expires: 
   if (o.signal?.aborted) throw new UploadCancelled();
   o.signal?.addEventListener("abort", onAbort);
   const cancelled = () => o.signal?.aborted === true;
+  const abortedP = new Promise<typeof ABORTED>((res) => {
+    if (inner.signal.aborted) res(ABORTED);
+    else inner.signal.addEventListener("abort", () => res(ABORTED), { once: true });
+  });
+  // a wait that ends the moment the upload is cancelled
+  const nap = async (ms: number): Promise<void> => {
+    if ((await Promise.race([sleep(ms), abortedP])) === ABORTED) throw new UploadCancelled();
+  };
 
+  // chunks the server holds, and the plaintext bytes they stand for
+  const stored = new Set<number>();
   let sent = 0;
+  const markStored = (i: number) => {
+    if (stored.has(i)) return;
+    stored.add(i);
+    const r = plainRange(file.size, i);
+    sent += r.end - r.start;
+  };
+  const resetStored = (have: Iterable<number>) => {
+    stored.clear();
+    sent = 0;
+    for (const i of have) if (Number.isInteger(i) && i >= 0 && i < count) markStored(i);
+  };
+
   let retrying = 0;
+  let offline = false;
   let finishing = false;
   const samples: { t: number; sent: number }[] = [];
   const report = () => {
@@ -81,38 +123,86 @@ export async function uploadFile(o: UploadOpts): Promise<{ id: string; expires: 
       total,
       bytesPerSec: bps,
       etaSec: eta,
-      state: finishing ? "finishing" : retrying > 0 ? "retrying" : "sending",
+      state: offline ? "offline" : finishing ? "finishing" : retrying > 0 ? "retrying" : "sending",
     });
   };
 
-  // returns the first response that is not a retryable failure
-  const call = async (url: string, init: RequestInit): Promise<Response> => {
-    for (let attempt = 0; ; attempt++) {
-      if (inner.signal.aborted) throw new UploadCancelled();
-      let resp: Response | null = null;
-      try {
-        resp = await o.fetch(url, { ...init, signal: inner.signal });
-      } catch {
-        if (inner.signal.aborted) throw new UploadCancelled();
-      }
-      if (resp && resp.status < 500 && resp.status !== 429) return resp;
-      if (attempt >= BACKOFF_MS.length) {
-        throw new UserError(
-          resp ? statusMessage(resp.status, name, false) : `could not upload ${name}: network error`,
-        );
-      }
-      retrying++;
+  let uid = "";
+
+  // After the fast retries fail with no answer at all, the network is down:
+  // try the session every 15 s. The first answer ends the wait and gives the
+  // server's list of stored chunks, so only missing ones are sent again.
+  let outage: Promise<void> | null = null;
+  const waitOnline = (): Promise<void> => {
+    outage ??= (async () => {
+      offline = true;
       report();
       try {
-        await sleep(BACKOFF_MS[attempt]);
+        for (let tries = 0; ; tries++) {
+          if (tries >= OFFLINE_TRIES) {
+            throw new UserError(`could not reach the server to upload ${name}; check the connection and send it again`);
+          }
+          await nap(OFFLINE_RETRY_MS);
+          let probe: Response;
+          try {
+            probe = await o.fetch(`${base}/uploads/${uid}`, { method: "GET", signal: inner.signal });
+          } catch {
+            if (inner.signal.aborted) throw new UploadCancelled();
+            continue;
+          }
+          if (probe.status === 404) throw new SessionGone(EXPIRED_OFFLINE);
+          if (probe.status !== 200) continue;
+          try {
+            resetStored(((await probe.json()) as { have: number[] }).have);
+          } catch {
+            continue;
+          }
+          return;
+        }
       } finally {
-        retrying--;
+        offline = false;
+        outage = null;
+        report();
       }
-      if (inner.signal.aborted) throw new UploadCancelled();
+    })();
+    return outage;
+  };
+
+  let retried = false; // the last call needed more than one attempt
+  // returns the first response that is not a retryable failure. skip says a
+  // request is no longer needed once the network is back.
+  const call = async (url: string, init: RequestInit, skip?: () => boolean): Promise<Response> => {
+    retried = false;
+    for (;;) {
+      let silent = false; // the last failure had no answer at all
+      for (let attempt = 0; ; attempt++) {
+        if (inner.signal.aborted) throw new UploadCancelled();
+        let resp: Response | null = null;
+        try {
+          resp = await o.fetch(url, { ...init, signal: inner.signal });
+        } catch {
+          if (inner.signal.aborted) throw new UploadCancelled();
+        }
+        if (resp && resp.status < 500 && resp.status !== 429) return resp;
+        retried = true;
+        silent = resp === null;
+        if (attempt >= BACKOFF_MS.length) {
+          if (!silent) throw new UserError(statusMessage(resp!.status, name, false));
+          break;
+        }
+        retrying++;
+        report();
+        try {
+          await nap(BACKOFF_MS[attempt]);
+        } finally {
+          retrying--;
+        }
+      }
+      await waitOnline();
+      if (skip?.()) return new Response(null, { status: 204 });
     }
   };
 
-  let uid = "";
   const cleanup = async () => {
     if (!uid) return;
     try {
@@ -124,32 +214,49 @@ export async function uploadFile(o: UploadOpts): Promise<{ id: string; expires: 
 
   try {
     const meta = await encryptMeta(key, rid, { fid, name, type, size: file.size, v: 2, chunk: CHUNK_SIZE });
-    let created: Response;
-    try {
-      created = await o.fetch(`${base}/uploads`, {
+    // The create request carries no abort signal: if the server answers after
+    // a cancel, the session id is still read and the session deleted.
+    const createP = (async () => {
+      const r = await o.fetch(`${base}/uploads`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ size: sealedSize(file.size), chunk: SEALED_CHUNK, meta }),
-        signal: inner.signal,
       });
-    } catch {
-      if (inner.signal.aborted) throw new UploadCancelled();
+      const id = r.status === 201 ? ((await r.json()) as { id: string }).id : "";
+      return { status: r.status, id };
+    })();
+    createP.catch(() => undefined);
+    let created: { status: number; id: string };
+    try {
+      const first = await Promise.race([createP, abortedP]);
+      if (first === ABORTED) {
+        void createP
+          .then(async (c) => {
+            if (c.id) await o.fetch(`${base}/uploads/${c.id}`, { method: "DELETE" });
+          })
+          .catch(() => undefined);
+        throw new UploadCancelled();
+      }
+      created = first;
+    } catch (err) {
+      if (err instanceof UploadCancelled) throw err;
       throw new UserError(`could not upload ${name}: network error`);
     }
+    uid = created.id;
+    if (inner.signal.aborted) throw new UploadCancelled();
     if (created.status !== 201) throw new UserError(statusMessage(created.status, name, true));
-    uid = ((await created.json()) as { id: string }).id;
 
     const putChunk = async (i: number): Promise<void> => {
       const { start, end } = plainRange(file.size, i);
       const plain = new Uint8Array(await file.slice(start, end).arrayBuffer());
       const sealed = await sealChunk(key, rid, fid, i, count, plain);
-      const resp = await call(`${base}/uploads/${uid}/chunks/${i}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/octet-stream" },
-        body: sealed,
-      });
+      const resp = await call(
+        `${base}/uploads/${uid}/chunks/${i}`,
+        { method: "PUT", headers: { "Content-Type": "application/octet-stream" }, body: sealed },
+        () => stored.has(i),
+      );
       if (resp.status !== 204) throw new UserError(statusMessage(resp.status, name, false));
-      sent += end - start;
+      markStored(i);
       report();
     };
 
@@ -159,6 +266,7 @@ export async function uploadFile(o: UploadOpts): Promise<{ id: string; expires: 
       const worker = async () => {
         while (!failure && next < indexes.length) {
           const i = indexes[next++];
+          if (stored.has(i)) continue;
           try {
             await putChunk(i);
           } catch (err) {
@@ -171,25 +279,44 @@ export async function uploadFile(o: UploadOpts): Promise<{ id: string; expires: 
       if (failure) throw failure;
     };
 
+    // a done that may have been applied already: look for the file itself
+    const settleUnsure = async (): Promise<UploadResult> => {
+      const found = o.findFile ? await o.findFile(fid) : null;
+      if (!found) throw new UserError(DONE_UNSURE);
+      uid = ""; // the session is consumed
+      return found;
+    };
+
     report();
     await sendAll(Array.from({ length: count }, (_, i) => i));
 
     finishing = true;
     report();
     for (let round = 0; ; round++) {
-      const resp = await call(`${base}/uploads/${uid}/done`, { method: "POST" });
+      let resp: Response;
+      try {
+        resp = await call(`${base}/uploads/${uid}/done`, { method: "POST" });
+      } catch (err) {
+        // the probe after an outage found no session: done may have run before it
+        if (err instanceof SessionGone) return await settleUnsure();
+        throw err;
+      }
       if (resp.status === 201) {
-        const out = (await resp.json()) as { id: string; expires: string };
+        const out = (await resp.json()) as UploadResult;
         uid = ""; // the session is consumed
         return out;
+      }
+      if (resp.status === 404) {
+        // a retry that finds no session may mean the first try went through
+        if (retried) return await settleUnsure();
+        throw new UserError("the room is gone or the upload expired; try again");
       }
       if (resp.status !== 409 || round >= DONE_ROUNDS) throw new UserError(statusMessage(resp.status, name, false));
       const have = await call(`${base}/uploads/${uid}`, { method: "GET" });
       if (have.status !== 200) throw new UserError(statusMessage(have.status, name, false));
-      const got = new Set(((await have.json()) as { have: number[] }).have);
-      const missing = Array.from({ length: count }, (_, i) => i).filter((i) => !got.has(i));
       // chunks the server lost are resent, so they no longer count as sent
-      sent = Array.from(got).reduce((n, i) => n + (i < count ? plainRange(file.size, i).end - plainRange(file.size, i).start : 0), 0);
+      resetStored(((await have.json()) as { have: number[] }).have);
+      const missing = Array.from({ length: count }, (_, i) => i).filter((i) => !stored.has(i));
       finishing = false;
       await sendAll(missing);
       finishing = true;

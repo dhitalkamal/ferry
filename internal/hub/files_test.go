@@ -83,7 +83,7 @@ func TestUploadBroadcastsFileToRoomOnly(t *testing.T) {
 		t.Fatal("unexpected room layout")
 	}
 
-	id := upload(t, srv, a.rid, "bWV0YQ", "cipher")
+	id := upload(t, srv, a.rid, "bWV0YQ", sealedBody)
 	for _, c := range []*conn{a, b} {
 		m := c.nextOfType(t, "file")
 		var f struct {
@@ -94,14 +94,14 @@ func TestUploadBroadcastsFileToRoomOnly(t *testing.T) {
 		if err := json.Unmarshal([]byte(m.Data), &f); err != nil {
 			t.Fatalf("data %q: %v", m.Data, err)
 		}
-		if f.ID != id || f.Meta != "bWV0YQ" || f.Size != 6 || f.Expires == "" {
+		if f.ID != id || f.Meta != "bWV0YQ" || f.Size != int64(len(sealedBody)) || f.Expires == "" {
 			t.Errorf("file = %+v", f)
 		}
 	}
 
 	// the first upload finished before this one, so a leak into the other
 	// room would arrive first
-	otherID := upload(t, srv, other.rid, "bWV0YQ", "x")
+	otherID := upload(t, srv, other.rid, "bWV0YQ", sealedBody)
 	var f struct{ ID string }
 	json.Unmarshal([]byte(other.nextOfType(t, "file").Data), &f)
 	if f.ID != otherID {
@@ -128,7 +128,7 @@ func (e *env) dialRaw(room string) *conn {
 func TestLateJoinerGetsFilesBetweenHelloAndPeers(t *testing.T) {
 	e, srv := newFilesEnv(t)
 	a := e.dial("net-a")
-	id := upload(t, srv, a.rid, "bWV0YQ", "cipher")
+	id := upload(t, srv, a.rid, "bWV0YQ", sealedBody)
 
 	late := e.dialRaw("net-a")
 	hello := late.next(t)
@@ -157,7 +157,7 @@ func TestDeleteBroadcastsFileGone(t *testing.T) {
 	e, srv := newFilesEnv(t)
 	a := e.dial("net-a")
 	b := e.dial("net-a")
-	id := upload(t, srv, a.rid, "bWV0YQ", "cipher")
+	id := upload(t, srv, a.rid, "bWV0YQ", sealedBody)
 	a.nextOfType(t, "file")
 	b.nextOfType(t, "file")
 
@@ -176,3 +176,6 @@ func TestDeleteBroadcastsFileGone(t *testing.T) {
 		}
 	}
 }
+
+// sealedBody is long enough to pass the server's 28 byte minimum.
+const sealedBody = "cipher-cipher-cipher-cipher-cipher"

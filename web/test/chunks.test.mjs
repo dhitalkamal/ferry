@@ -120,3 +120,28 @@ test("isChunked", () => {
   assert.equal(isChunked({ ...base, v: 2 }), false);
   assert.equal(isChunked({ ...base, v: 2, chunk: 1024 }), false);
 });
+
+// these check the explicit length tests in openChunk by their message: without
+// them the same inputs would still fail, but inside decrypt with another error
+test("openChunk names a bad length before it tries to decrypt", async () => {
+  const { generateRoomKey } = await import("../static/js/crypto.js");
+  const key = await generateRoomKey();
+  const RID = "AAAAAAAAAAAAAAAAAAAAAA";
+  const FID = "ffffffffffffffffffffff";
+  const bad = /bad length/;
+  await assert.rejects(openChunk(key, RID, FID, 0, 1, new Uint8Array(CHUNK_OVERHEAD - 1)), bad);
+  await assert.rejects(openChunk(key, RID, FID, 0, 1, new Uint8Array(SEALED_CHUNK + 1)), bad);
+  // a chunk that is not the last must be full size
+  await assert.rejects(openChunk(key, RID, FID, 0, 3, new Uint8Array(SEALED_CHUNK - 1)), bad);
+  await assert.rejects(openChunk(key, RID, FID, 1, 3, new Uint8Array(CHUNK_OVERHEAD)), bad);
+});
+
+test("openChunk accepts the exact lengths a valid chunk has", async () => {
+  const { generateRoomKey } = await import("../static/js/crypto.js");
+  const key = await generateRoomKey();
+  const RID = "AAAAAAAAAAAAAAAAAAAAAA";
+  const FID = "ffffffffffffffffffffff";
+  const empty = await sealChunk(key, RID, FID, 0, 1, new Uint8Array(0));
+  assert.equal(empty.length, CHUNK_OVERHEAD);
+  assert.equal((await openChunk(key, RID, FID, 0, 1, empty)).length, 0);
+});

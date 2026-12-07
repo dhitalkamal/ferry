@@ -26,11 +26,23 @@ function fakeServer(opts = {}) {
     failPut: opts.failPut ?? (() => null),
     doneStatuses: opts.doneStatuses ?? [],
     delay: opts.delay ?? 0,
+    down: opts.down ?? (() => false), // true: every request fails with a network error
+    sessionGone: false, // GET and PUT answer 404
+    createDelay: opts.createDelay ?? 0,
+    loseDoneReply: opts.loseDoneReply ?? false, // the first done is applied but its reply is lost
+    committed: false,
+    loseReply: new Set(opts.loseReply ?? []), // chunks stored whose first reply is lost
+    lostOnce: false,
+    createdCount: 0,
+    putOkCount: new Map(),
   };
   s.fetch = async (url, init = {}) => {
     const method = init.method ?? "GET";
     const path = String(url).replace(`/api/rooms/${RID}`, "");
+    if (s.down()) throw new TypeError("network");
     if (method === "POST" && path === "/uploads") {
+      s.createdCount++;
+      if (s.createDelay) await new Promise((r) => setTimeout(r, s.createDelay));
       if (s.createStatus !== 201) return resp(s.createStatus);
       s.created = JSON.parse(init.body);
       return resp(201, { id: "u".repeat(22) });
@@ -49,18 +61,35 @@ function fakeServer(opts = {}) {
             rej(new DOMException("aborted", "AbortError"));
           });
         });
+        if (s.down()) throw new TypeError("network");
         const f = s.failPut(n, s.puts);
         if (f === "net") throw new TypeError("network");
         if (f) return resp(f);
+        if (s.sessionGone) return resp(404);
+        s.putOkCount.set(n, (s.putOkCount.get(n) ?? 0) + 1);
         s.chunks.set(n, new Uint8Array(init.body));
+        if (s.loseReply.delete(n)) {
+          s.lostOnce = true;
+          throw new TypeError("network");
+        }
         return resp(204);
       } finally {
         s.inflight--;
       }
     }
-    if (method === "GET" && /^\/uploads\/u+$/.test(path)) return resp(200, { have: [...s.chunks.keys()] });
+    if (method === "GET" && /^\/uploads\/u+$/.test(path)) {
+      if (s.sessionGone || s.committed) return resp(404);
+      return resp(200, { have: [...s.chunks.keys()] });
+    }
     if (method === "POST" && /\/done$/.test(path)) {
       s.doneCalls++;
+      if (s.committed) return resp(404);
+      if (s.loseDoneReply && s.doneCalls === 1) {
+        s.committed = true;
+        throw new TypeError("network");
+      }
+      const forced404 = s.doneStatuses[0] === 404 ? s.doneStatuses.shift() : null;
+      if (forced404) return resp(404);
       const forced = s.doneStatuses.shift();
       if (forced === 409) {
         s.chunks.delete(1);
@@ -231,4 +260,166 @@ test("progress reports speed and eta from a moving window", async () => {
   );
   const mid = seen.find((p) => p.sent > 0 && p.sent < p.total && p.bytesPerSec > 0);
   assert.ok(mid && mid.etaSec > 0);
+});
+
+// ---- done reply lost ----
+
+const FOUND = { id: "found-file", expires: "2030-01-01T00:00:00Z" };
+
+test("a lost done reply: the retry gets 404 and findFile settles it as success", async () => {
+  const srv = fakeServer({ loseDoneReply: true });
+  const asked = [];
+  const out = await uploadFile(
+    await base(srv, new Blob([pattern(100)]), {
+      findFile: async (fid) => {
+        asked.push(fid);
+        return FOUND;
+      },
+    }),
+  );
+  assert.deepEqual(out, FOUND);
+  assert.deepEqual(asked, [FID]);
+  assert.equal(srv.doneCalls, 2);
+});
+
+test("a lost done reply with no file found says the upload may not have finished", async () => {
+  const srv = fakeServer({ loseDoneReply: true });
+  await assert.rejects(
+    uploadFile(await base(srv, new Blob([pattern(100)]), { findFile: async () => null })),
+    /may not have finished; check the file list before sending it again/,
+  );
+});
+
+test("without a findFile callback a retried 404 also says it may not have finished", async () => {
+  const srv = fakeServer({ loseDoneReply: true });
+  await assert.rejects(uploadFile(await base(srv, new Blob([pattern(100)]))), /may not have finished/);
+});
+
+test("a 404 on the first done attempt keeps the room-gone message and does not ask findFile", async () => {
+  const srv = fakeServer({ doneStatuses: [404] });
+  let asked = 0;
+  await assert.rejects(
+    uploadFile(await base(srv, new Blob([pattern(100)]), { findFile: async () => (asked++, FOUND) })),
+    /the room is gone or the upload expired; try again/,
+  );
+  assert.equal(asked, 0);
+});
+
+// ---- long outage ----
+
+function clockSleep() {
+  const c = { t: 0, sleeps: [] };
+  c.sleep = async (ms) => {
+    c.sleeps.push(ms);
+    c.t += ms;
+  };
+  return c;
+}
+
+test("an outage of 40 s: the upload waits, resumes and sends each chunk once", async () => {
+  const c = clockSleep();
+  const srv = fakeServer({ delay: 1, down: () => srv.chunks.size >= 3 && c.t < 40_000 });
+  const states = [];
+  const out = await uploadFile(
+    await base(srv, new Blob([pattern(8 * CHUNK_SIZE)]), { sleep: c.sleep, onProgress: (p) => states.push(p.state) }),
+  );
+  assert.equal(out.id, "file1");
+  assert.ok(states.includes("offline"), "no offline state was reported");
+  assert.equal(srv.chunks.size, 8);
+  for (let i = 0; i < 8; i++) assert.equal(srv.putOkCount.get(i), 1, `chunk ${i} was stored ${srv.putOkCount.get(i)} times`);
+  assert.equal(states.at(-1), "finishing");
+  assert.ok(c.sleeps.includes(15_000));
+});
+
+test("after an outage a chunk the server stored but never acknowledged is not sent again", async () => {
+  const c = clockSleep();
+  const srv = fakeServer({ loseReply: [1], down: () => srv.lostOnce && c.t < 40_000 });
+  await uploadFile(await base(srv, new Blob([pattern(3 * CHUNK_SIZE)]), { sleep: c.sleep }));
+  for (let i = 0; i < 3; i++) assert.equal(srv.putOkCount.get(i), 1, `chunk ${i} was stored ${srv.putOkCount.get(i)} times`);
+});
+
+test("a session that is gone after the outage gives the expired-offline message", async () => {
+  const c = clockSleep();
+  const srv = fakeServer({
+    delay: 1,
+    down: () => {
+      if (c.t >= 40_000) srv.sessionGone = true;
+      return srv.chunks.size >= 2 && c.t < 40_000;
+    },
+  });
+  await assert.rejects(
+    uploadFile(await base(srv, new Blob([pattern(6 * CHUNK_SIZE)]), { sleep: c.sleep })),
+    /the upload expired while offline; send it again/,
+  );
+});
+
+test("an outage that never ends fails after 10 minutes of waiting", async () => {
+  const c = clockSleep();
+  const srv = fakeServer({ down: () => srv.createdCount > 0 });
+  await assert.rejects(uploadFile(await base(srv, new Blob([pattern(100)]), { sleep: c.sleep })), /could not reach the server/);
+  const waited = c.sleeps.filter((ms) => ms === 15_000).length;
+  assert.ok(waited >= 40, `waited ${waited} times`);
+  assert.ok(c.t >= 10 * 60 * 1000);
+});
+
+test("cancel works while waiting for the network", async () => {
+  let n = 0;
+  const hang = (ms) => (n++ < 6 ? Promise.resolve() : new Promise(() => {}));
+  const srv = fakeServer({ down: () => srv.createdCount > 0 });
+  const ac = new AbortController();
+  const states = [];
+  const p = uploadFile(await base(srv, new Blob([pattern(100)]), { sleep: hang, signal: ac.signal, onProgress: (x) => states.push(x.state) }));
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(states.includes("offline"));
+  ac.abort();
+  await assert.rejects(p, /cancelled/);
+});
+
+// ---- abort while the session is being created ----
+
+test("an abort after POST /uploads was sent still deletes the session the server made", async () => {
+  const srv = fakeServer({ createDelay: 60 });
+  const ac = new AbortController();
+  const p = uploadFile(await base(srv, new Blob([pattern(100)]), { signal: ac.signal }));
+  await new Promise((r) => setTimeout(r, 15));
+  ac.abort();
+  await assert.rejects(p, /cancelled/);
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(srv.createdCount, 1);
+  assert.equal(srv.deletes, 1);
+});
+
+// ---- lazy reads ----
+
+test("with every PUT held, no more than 3 slices have been read", async () => {
+  const data = pattern(8 * CHUNK_SIZE);
+  const blob = new Blob([data]);
+  let sliced = 0;
+  const wrapped = {
+    size: blob.size,
+    slice(a, b) {
+      sliced++;
+      return blob.slice(a, b);
+    },
+  };
+  const held = [];
+  const fetchHold = async (url, init = {}) => {
+    const method = init.method ?? "GET";
+    if (method === "POST" && String(url).endsWith("/uploads")) return resp(201, { id: "u".repeat(22) });
+    if (method === "PUT") return new Promise((res) => held.push(() => res(resp(204))));
+    if (method === "POST") return resp(201, { id: "file1", expires: "2030-01-01T00:00:00Z" });
+    return resp(204);
+  };
+  const o = await base(fakeServer(), wrapped, { fetch: fetchHold });
+  const p = uploadFile(o);
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(held.length, 3, "three PUTs should be pending");
+  assert.equal(sliced, 3, `${sliced} slices were read while only 3 chunks can be in flight`);
+  while (held.length) {
+    held.shift()();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(sliced <= 3 + (8 - held.length), "slices read ran ahead of the sends");
+  }
+  await p;
+  assert.equal(sliced, 8);
 });

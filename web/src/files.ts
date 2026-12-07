@@ -4,6 +4,8 @@ import { CHUNK_OVERHEAD, MAX_FILE_BYTES, openChunk } from "./chunks.js";
 import { UploadCancelled, uploadFile, type Progress } from "./uploader.js";
 import type { DownloadProgress } from "./downloader.js";
 import { saveDownload } from "./save.js";
+import { pollFor, sameRid, sameRoomState } from "./resume.js";
+import { MAX_THUMB_BYTES, thumbEligible } from "./thumb.js";
 
 const SEAL_OVERHEAD = CHUNK_OVERHEAD;
 const MAX_NAME_CHARS = 200;
@@ -34,6 +36,7 @@ export function formatEta(sec: number): string {
 
 export function progressText(p: Progress): string {
   const head = `${formatSize(p.sent)} of ${formatSize(p.total)}`;
+  if (p.state === "offline") return `${head} - waiting for network...`;
   if (p.state === "retrying") return `${head} - reconnecting...`;
   if (p.state === "finishing") return `${head} - finishing...`;
   if (p.bytesPerSec <= 0) return head;
@@ -62,8 +65,6 @@ export function fileKind(type: string): "img" | "pdf" | "doc" {
   if (type === "application/pdf") return "pdf";
   return "doc";
 }
-
-export const MAX_THUMB_BYTES = 10 * 1024 * 1024;
 
 export interface PreviewEls {
   root: HTMLElement;
@@ -162,6 +163,7 @@ async function readCapped(resp: Response, cap: number): Promise<Uint8Array<Array
 export class FileShare {
   private rid = "";
   private key: CryptoKey | null = null;
+  private keyRaw: string | null = null;
   private rows = new Map<string, Row>();
   private gen = 0; // bumped when rid or key change, so late decrypts are dropped
   private queue: File[] = [];
@@ -255,6 +257,8 @@ export class FileShare {
   }
 
   setRid(rid: string): void {
+    // every reconnect says hello again with the same room
+    if (sameRid(this.rid, rid)) return;
     this.rid = rid;
     this.gen++;
     this.cancelUploads();
@@ -264,8 +268,14 @@ export class FileShare {
     this.render();
   }
 
-  setKey(key: CryptoKey | null): void {
+  setKey(key: CryptoKey | null, raw: string | null = null): void {
+    if (sameRoomState(this.rid, this.keyRaw, this.rid, raw)) {
+      // the same key again: nothing running may stop
+      this.key = key;
+      return;
+    }
     this.key = key;
+    this.keyRaw = raw;
     this.gen++;
     this.cancelUploads();
     this.applyEnabled();
@@ -334,7 +344,7 @@ export class FileShare {
   private settle(gen: number, row: Row, meta: FileMeta | null): void {
     if (gen !== this.gen || this.rows.get(row.entry.id) !== row) return;
     row.meta = meta;
-    if (meta && fileKind(meta.type) === "img" && meta.size <= MAX_THUMB_BYTES && row.entry.size <= MAX_THUMB_BYTES + SEAL_OVERHEAD) {
+    if (meta && thumbEligible(meta.type, meta.size, row.entry.size)) {
       if (saveData()) row.manual = true;
       else void this.loadThumb(row, gen);
     }
@@ -429,6 +439,16 @@ export class FileShare {
     }
   }
 
+  // a file of this room by its fid, waiting a moment for its "file" event
+  private findFile(fid: string): Promise<{ id: string; expires: string } | null> {
+    return pollFor(() => {
+      for (const r of this.rows.values()) {
+        if (r.meta && r.meta.fid === fid) return { id: r.entry.id, expires: r.entry.expires };
+      }
+      return null;
+    }, 3000, 200);
+  }
+
   private setPct(up: Upload, frac: number): void {
     up.pct = Math.max(0, Math.min(100, Math.round(frac * 100)));
     if (up.fill) up.fill.style.width = `${up.pct}%`;
@@ -449,6 +469,7 @@ export class FileShare {
         type: file.type,
         fetch: (input, init) => fetch(input, init),
         signal: up.abort.signal,
+        findFile: (fid) => this.findFile(fid),
         onProgress: (p) => {
           up.text = progressText(p);
           this.setPct(up, p.total > 0 ? p.sent / p.total : 1);
