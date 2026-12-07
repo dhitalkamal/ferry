@@ -42,6 +42,7 @@ export function acceptAuto(s: { linked: boolean; joiningCode: boolean; hasHome: 
  * settling are the devices already in, and reconnects reuse a known name. */
 export class JoinWatch {
   private seen = new Set<string>();
+  private ids = new Set<string>();
   private since = Infinity;
   constructor(private now: () => number = Date.now) {}
 
@@ -53,14 +54,19 @@ export class JoinWatch {
   /** Call when the key goes or the room changes. */
   reset(): void {
     this.seen.clear();
+    this.ids.clear();
     this.since = Infinity;
   }
 
-  /** True once for a name that shows up after the room settled. */
-  isNew(name: string): boolean {
-    if (!name || this.seen.has(name)) return false;
+  /** True once for a device that shows up after the room settled. A known
+   * client id with a new name is a rename; a known name with a new id is a
+   * reconnect. Two devices with one name are announced once. */
+  isNew(id: string, name: string): boolean {
+    if (!name) return false;
+    const known = this.ids.has(id) || this.seen.has(name);
+    this.ids.add(id);
     this.seen.add(name);
-    return this.now() - this.since >= SETTLE_MS;
+    return !known && this.now() - this.since >= SETTLE_MS;
   }
 }
 

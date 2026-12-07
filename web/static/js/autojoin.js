@@ -41,6 +41,7 @@ export function acceptAuto(s) {
 export class JoinWatch {
     now;
     seen = new Set();
+    ids = new Set();
     since = Infinity;
     constructor(now = Date.now) {
         this.now = now;
@@ -52,14 +53,19 @@ export class JoinWatch {
     /** Call when the key goes or the room changes. */
     reset() {
         this.seen.clear();
+        this.ids.clear();
         this.since = Infinity;
     }
-    /** True once for a name that shows up after the room settled. */
-    isNew(name) {
-        if (!name || this.seen.has(name))
+    /** True once for a device that shows up after the room settled. A known
+     * client id with a new name is a rename; a known name with a new id is a
+     * reconnect. Two devices with one name are announced once. */
+    isNew(id, name) {
+        if (!name)
             return false;
+        const known = this.ids.has(id) || this.seen.has(name);
+        this.ids.add(id);
         this.seen.add(name);
-        return this.now() - this.since >= SETTLE_MS;
+        return !known && this.now() - this.since >= SETTLE_MS;
     }
 }
 export function readAsk(store) {

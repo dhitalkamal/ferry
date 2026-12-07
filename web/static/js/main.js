@@ -1,7 +1,7 @@
 import { b64uDecode, checkCommitment, commitment, confirmCode, decrypt, decryptPresence, encrypt, encryptPresence, exportRoomKey, generateRoomKey, importRoomKey, makeGrant, makeRequest, openGrant, } from "./crypto.js";
 import { FileShare } from "./files.js";
 import { decide } from "./keyplan.js";
-import { AutoJoinLimiter, JoinWatch, acceptAuto, decide as decideJoin, readAsk, writeAsk } from "./autojoin.js";
+import { ASK_KEY, AutoJoinLimiter, JoinWatch, acceptAuto, decide as decideJoin, readAsk, writeAsk } from "./autojoin.js";
 import { NAME_KEY, buildKeyRequest, defaultName, parseKeyRequest, sanitizeName } from "./names.js";
 import { GateLease, Latest, OfferGate, OfferQueue, decideIncoming, keyCandidates, nextTs, pendingFor } from "./races.js";
 import { appendShared, joinShared, sharedIdFromSearch, withoutShared } from "./share.js";
@@ -129,8 +129,6 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
     let peers = 1;
     let rid = "";
     let linked = false;
-    // off by default: devices on the same network join without a prompt
-    let askJoin = readAsk(localStorage);
     const joinWatch = new JoinWatch();
     const autoAccept = () => acceptAuto({ linked, joiningCode, hasHome: home !== null });
     // set while a code join is in flight; the code is single use, so on hello
@@ -384,7 +382,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
             const name = await decryptPresence(key, rid, data);
             if (my !== epoch || key !== roomKey || !name)
                 return;
-            if (peersKnown && joinWatch.isNew(name))
+            if (peersKnown && joinWatch.isNew(from, name))
                 ok(`${name} joined your devices`);
             names.set(from, name);
             rawPresence.delete(from);
@@ -647,9 +645,10 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
             };
             // the server says the requester joined by address and Ask is off: the
             // exchange above already ran, only the click is skipped
-            if (decideJoin(o.net, askJoin, autoLimiter) === "auto") {
+            // read now, not at load: another tab may have changed it
+            if (decideJoin(o.net, readAsk(localStorage), autoLimiter) === "auto") {
                 // this device announces the join itself; its presence must not repeat it
-                joinWatch.isNew(o.label);
+                joinWatch.isNew(from, o.label);
                 await grant(true);
                 return;
             }
@@ -981,10 +980,12 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
         devSelf.hidden = false;
     }
     if (askJoinBox) {
-        askJoinBox.checked = askJoin;
-        askJoinBox.addEventListener("change", () => {
-            askJoin = askJoinBox.checked;
-            writeAsk(localStorage, askJoin);
+        // off by default: devices on the same network join without a prompt
+        askJoinBox.checked = readAsk(localStorage);
+        askJoinBox.addEventListener("change", () => writeAsk(localStorage, askJoinBox.checked));
+        window.addEventListener("storage", (ev) => {
+            if (ev.key === ASK_KEY || ev.key === null)
+                askJoinBox.checked = readAsk(localStorage);
         });
     }
     forgetBtn.addEventListener("click", () => {

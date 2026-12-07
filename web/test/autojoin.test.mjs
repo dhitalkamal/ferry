@@ -53,15 +53,25 @@ test("acceptAuto: only a plain network-room request skips the code compare", () 
 test("JoinWatch: devices already in while settling are not announced", () => {
   const c = clock(0);
   const w = new JoinWatch(c.now);
-  assert.equal(w.isNew("Mac"), false, "before the key: nothing is new");
+  assert.equal(w.isNew("c1", "Mac"), false, "before the key: nothing is new");
   w.keyed();
   c.t += 1000;
-  assert.equal(w.isNew("iPhone"), false, "settling");
+  assert.equal(w.isNew("c2", "iPhone"), false, "settling");
   c.t += SETTLE_MS;
-  assert.equal(w.isNew("iPhone"), false, "a reconnect of a known name");
-  assert.equal(w.isNew("Pixel"), true, "a new device after settling");
-  assert.equal(w.isNew("Pixel"), false, "announced once");
-  assert.equal(w.isNew(""), false);
+  assert.equal(w.isNew("c9", "iPhone"), false, "a reconnect: new id, known name");
+  assert.equal(w.isNew("c3", "Pixel"), true, "a new device after settling");
+  assert.equal(w.isNew("c3", "Pixel"), false, "announced once");
+  assert.equal(w.isNew("c4", ""), false);
+});
+
+test("JoinWatch: a device that renames itself has not joined", () => {
+  const c = clock(0);
+  const w = new JoinWatch(c.now);
+  w.keyed();
+  assert.equal(w.isNew("c1", "iPhone"), false, "already in while settling");
+  c.t += SETTLE_MS;
+  assert.equal(w.isNew("c1", "Sam's phone"), false, "same id, new name");
+  assert.equal(w.isNew("c2", "Sam's phone"), false, "and that name is known after a reconnect");
 });
 
 test("JoinWatch: reset forgets names and waits for the next key", () => {
@@ -69,13 +79,13 @@ test("JoinWatch: reset forgets names and waits for the next key", () => {
   const w = new JoinWatch(c.now);
   w.keyed();
   c.t += SETTLE_MS;
-  assert.equal(w.isNew("Pixel"), true);
+  assert.equal(w.isNew("c1", "Pixel"), true);
   w.reset();
   c.t += SETTLE_MS;
-  assert.equal(w.isNew("Pixel"), false, "no key yet after reset");
+  assert.equal(w.isNew("c2", "Pixel"), false, "no key yet after reset");
   w.keyed();
   c.t += SETTLE_MS;
-  assert.equal(w.isNew("iPad"), true);
+  assert.equal(w.isNew("c3", "iPad"), true);
 });
 
 test("ask setting: read and write, off by default, storage errors tolerated", () => {

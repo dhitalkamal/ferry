@@ -103,7 +103,7 @@ sequenceDiagram
   B->>S: key-request (data = JSON {c: SHA-256(pubB), n: label})
   S-->>A: key-request (from = B's id, via = "net" because B joined by address)
   Note over A: OfferGate: only one offer at a time. Ignores further requests while one is outstanding (30 s without a reveal, then 3 s pause; 3 s pause after Deny)
-  Note over A: makeRequest (fresh pair pubA), answers without a click
+  Note over A: makeRequest (fresh pair pubA), makes the offer without a click
   A->>S: key-offer (to = B, data = pubA)
   S-->>B: key-offer (only B gets it)
   Note over B: reveals to the first offer, queues up to 5 more (distinct senders). No grant in 20 s: reveal to the next one, new code
@@ -123,7 +123,8 @@ Which steps need a person (`web/src/autojoin.ts`):
 
 - Holder side, `decide(net, ask, limiter)`: the server sets `via: "net"` on a relayed `key-request` only when the sender's WebSocket joined by address (`/ws` with no `?room` or `?code`), and clears any `via` a client sent. The holder grants without the Approve sheet when `via` is `"net"`, the device's "Ask before new devices join" switch (`ferry:ask-join` in `localStorage`, off by default) is off, and `AutoJoinLimiter` allows it (one per 10 s per device, shared by the main and the discovery holder). Anything else shows the Approve sheet as before. An older server sends no `via`, so every request asks.
 - Requester side, `acceptAuto`: a device that asked from the network room (not linked, not joining by code, no home) adopts the grant without "Same code on the other screen?". A code or link join still shows that check.
-- The exchange itself (commitment, reveal, one offer at a time) runs the same either way; only the clicks are skipped. Without the clicks the 4-digit code no longer stops a server in the middle, which is why "Ask" exists.
+- The exchange itself (commitment, reveal, one offer at a time) runs the same either way; only the clicks are skipped. Without the clicks the 4-digit code no longer stops a server in the middle, which is why "Ask" exists. "Ask" is a holder setting: a new device that asked from the network room still adopts the first grant it gets without the compare, so a stranger who answers first can hand it a different room. Code and QR pairing keep the compare on both sides.
+- The discovery holder answers in whatever network room the device is in now, so a remembered device away from home auto-joins new devices there too, unless its "Ask" is on.
 - `JoinWatch` lets other devices in the room say "<name> joined your devices" for a name that first shows up 5 s or more after this device got the key, so devices already in the room are not announced.
 
 ### c. Linking by code and by QR link
@@ -151,7 +152,7 @@ sequenceDiagram
 
 After a device gets the room key (it made it, it received a grant, or it opened a QR link), it saves `{rid, key}` as its home in `localStorage` (`ferry:home`). The last one wins. On the next visit the page opens `/ws?room=<home rid>` and uses the stored key, with no code and no approval. A `?room=` join creates the room if it is empty, so this works after a restart or after everyone left.
 
-While a device sits in its home room it also keeps one second WebSocket to the network room (`/ws`, no query), called the discovery connection. That socket never sends or shows text, files or names. It only answers key requests as a holder, with the same commit-then-reveal rules, the same one-offer-at-a-time gate and the same Approve decision as in (b): a request marked `via: "net"` joins by itself unless "Ask" is on. The one difference is the grant: the sealed box holds JSON `{"k": key, "r": home rid}` instead of the bare key. The new device, which sits in the network room with no key, opens it, saves `{r, k}` as its home and switches to `/ws?room=<r>`.
+While a device sits in its home room it also keeps one second WebSocket to the network room (`/ws`, no query), called the discovery connection. That socket never sends or shows text or files, and shows a name only in the Approve sheet or the "<name> joined your devices" notice. It only answers key requests as a holder, with the same commit-then-reveal rules, the same one-offer-at-a-time gate and the same Approve decision as in (b): a request marked `via: "net"` joins by itself unless "Ask" is on. The one difference is the grant: the sealed box holds JSON `{"k": key, "r": home rid}` instead of the bare key. The new device, which sits in the network room with no key, opens it, saves `{r, k}` as its home and switches to `/ws?room=<r>`.
 
 ```mermaid
 sequenceDiagram
