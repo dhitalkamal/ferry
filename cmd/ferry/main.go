@@ -61,13 +61,18 @@ func run(args []string, out io.Writer) error {
 	// trust the last X-Forwarded-For entry when behind our own reverse proxy
 	trustProxy := fs.Bool("trust-proxy", false, "trust X-Forwarded-For")
 	dataDir := fs.String("data-dir", "", "folder for uploaded ciphertext (default: new temp folder)")
-	maxStorage := fs.String("max-storage", "2G", "cap on all stored uploads, e.g. 512M or 2G")
+	maxStorage := fs.String("max-storage", "50G", "cap on all stored uploads, e.g. 512M or 50G")
+	maxFile := fs.String("max-file", "10G", "largest single file (plaintext), e.g. 512M or 10G")
 	if err := fs.Parse(args); err != nil {
 		return fmt.Errorf("parse flags: %w", err)
 	}
 	storageCap, err := parseSize(*maxStorage)
 	if err != nil {
 		return fmt.Errorf("-max-storage: %w", err)
+	}
+	fileCap, err := parseSize(*maxFile)
+	if err != nil {
+		return fmt.Errorf("-max-file: %w", err)
 	}
 
 	// the temp dir goes last: sweepers and handlers must be done with it
@@ -84,6 +89,8 @@ func run(args []string, out io.Writer) error {
 		return fmt.Errorf("open file store: %w", err)
 	}
 	store.MaxStorage = storageCap
+	// the allowance covers the 28 bytes sealed onto each 8 MiB chunk
+	store.MaxFile = fileCap + 1<<20
 
 	h := hub.New()
 	h.Files = store

@@ -1,9 +1,9 @@
 package hub
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -35,17 +35,37 @@ func newFilesEnv(t *testing.T) (*env, *httptest.Server) {
 	return &env{t: t, hub: h, srv: srv}, srv
 }
 
+// upload stores body as a one-chunk file through the session API.
 func upload(t *testing.T, srv *httptest.Server, rid, meta, body string) string {
 	t.Helper()
-	req, _ := http.NewRequest("POST", srv.URL+"/api/rooms/"+rid+"/files", bytes.NewBufferString(body))
-	req.Header.Set("X-Meta", meta)
-	resp, err := http.DefaultClient.Do(req)
+	base := srv.URL + "/api/rooms/" + rid + "/uploads"
+	req := fmt.Sprintf(`{"size":%d,"chunk":%d,"meta":%q}`, len(body), 64<<10+28, meta)
+	resp, err := http.Post(base, "application/json", strings.NewReader(req))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sess struct{ ID string }
+	err = json.NewDecoder(resp.Body).Decode(&sess)
+	resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create upload status = %d, err = %v", resp.StatusCode, err)
+	}
+	put, _ := http.NewRequest("PUT", base+"/"+sess.ID+"/chunks/0", strings.NewReader(body))
+	resp, err = http.DefaultClient.Do(put)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("chunk status = %d", resp.StatusCode)
+	}
+	resp, err = http.Post(base+"/"+sess.ID+"/done", "application/json", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("upload status = %d", resp.StatusCode)
+		t.Fatalf("done status = %d", resp.StatusCode)
 	}
 	var out struct{ ID string }
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {

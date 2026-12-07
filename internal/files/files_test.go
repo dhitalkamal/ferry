@@ -3,6 +3,8 @@ package files
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -60,6 +62,7 @@ func newEnv(t *testing.T) *env {
 		t.Fatal(err)
 	}
 	e := &env{t: t, store: st, dir: dir, clock: clk, offline: map[string]bool{}}
+	st.freeSpace = func(string) (int64, error) { return 1 << 40, nil }
 	st.Live = func(rid string) bool {
 		e.mu.Lock()
 		defer e.mu.Unlock()
@@ -98,9 +101,74 @@ func (e *env) do(method, path string, body io.Reader, hdr map[string]string) *ht
 	return resp
 }
 
+const sc = minChunk // sealed chunk size used by most tests
+
+func (e *env) create(rid string, size, chunk int64, m string) *http.Response {
+	e.t.Helper()
+	body := fmt.Sprintf(`{"size":%d,"chunk":%d,"meta":%q}`, size, chunk, m)
+	return e.do("POST", "/api/rooms/"+rid+"/uploads", strings.NewReader(body), nil)
+}
+
+func (e *env) mustCreate(rid string, size int64) string {
+	e.t.Helper()
+	resp := e.create(rid, size, sc, meta)
+	if resp.StatusCode != http.StatusCreated {
+		e.t.Fatalf("create status = %d, want 201", resp.StatusCode)
+	}
+	var out struct{ ID string }
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		e.t.Fatal(err)
+	}
+	if !idPattern.MatchString(out.ID) {
+		e.t.Fatalf("upload id %q has the wrong shape", out.ID)
+	}
+	return out.ID
+}
+
+func (e *env) put(rid, uid string, n int, data []byte) *http.Response {
+	e.t.Helper()
+	return e.do("PUT", fmt.Sprintf("/api/rooms/%s/uploads/%s/chunks/%d", rid, uid, n), bytes.NewReader(data), nil)
+}
+
+func (e *env) mustPut(rid, uid string, n int, data []byte) {
+	e.t.Helper()
+	if resp := e.put(rid, uid, n, data); resp.StatusCode != http.StatusNoContent {
+		e.t.Fatalf("put chunk %d status = %d, want 204", n, resp.StatusCode)
+	}
+}
+
+func (e *env) done(rid, uid string) *http.Response {
+	e.t.Helper()
+	return e.do("POST", "/api/rooms/"+rid+"/uploads/"+uid+"/done", nil, nil)
+}
+
+// chunkOf slices data the way a client does with chunk size sc.
+func chunkOf(data []byte, n int) []byte {
+	lo := n * sc
+	hi := min(len(data), lo+sc)
+	return data[lo:hi]
+}
+
+func chunkCount(size int) int { return (size + sc - 1) / sc }
+
+// upload runs a whole session and returns the first response that is not a
+// success, or the done response.
 func (e *env) upload(rid string, data []byte) *http.Response {
 	e.t.Helper()
-	return e.do("POST", "/api/rooms/"+rid+"/files", bytes.NewReader(data), map[string]string{"X-Meta": meta})
+	resp := e.create(rid, int64(len(data)), sc, meta)
+	if resp.StatusCode != http.StatusCreated {
+		return resp
+	}
+	var out struct{ ID string }
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		e.t.Fatal(err)
+	}
+	for n := 0; n < chunkCount(len(data)); n++ {
+		if r := e.put(rid, out.ID, n, chunkOf(data, n)); r.StatusCode != http.StatusNoContent {
+			return r
+		}
+	}
+	return e.done(rid, out.ID)
 }
 
 func (e *env) mustUpload(rid string, data []byte) string {
@@ -182,17 +250,15 @@ func TestUploadThenDownloadIsIdentical(t *testing.T) {
 	}
 }
 
-func TestBodyOverLimitIs413(t *testing.T) {
+func TestSizeOverMaxFileIs413(t *testing.T) {
 	e := newEnv(t)
-	e.store.MaxBody = 10
-
-	if resp := e.upload(ridA, make([]byte, 11)); resp.StatusCode != http.StatusRequestEntityTooLarge {
-		t.Errorf("known length: status = %d, want 413", resp.StatusCode)
+	e.store.MaxFile = 10
+	if resp := e.create(ridA, 11, sc, meta); resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Errorf("status = %d, want 413", resp.StatusCode)
 	}
-	if names := e.onDisk(); len(names) != 0 {
-		t.Errorf("data dir = %v, want empty after rejected uploads", names)
+	if n, b := e.pendingState(); n != 0 || b != 0 {
+		t.Errorf("pending = %d, %d after a refused create", n, b)
 	}
-	// exactly the limit is fine
 	e.mustUpload(ridA, make([]byte, 10))
 }
 
@@ -304,9 +370,13 @@ func TestBadIdsAreRejectedWithoutTouchingDisk(t *testing.T) {
 		t.Fatal(err)
 	}
 	cases := []struct{ method, path string }{
-		{"POST", "/api/rooms/short/files"},
-		{"POST", "/api/rooms/" + strings.Repeat("A", 23) + "/files"},
-		{"POST", "/api/rooms/AAAAAAAAAAAAAAAAAAAA!A/files"},
+		{"POST", "/api/rooms/short/uploads"},
+		{"POST", "/api/rooms/" + strings.Repeat("A", 23) + "/uploads"},
+		{"POST", "/api/rooms/AAAAAAAAAAAAAAAAAAAA!A/uploads"},
+		{"PUT", "/api/rooms/" + ridA + "/uploads/short/chunks/0"},
+		{"GET", "/api/rooms/" + ridA + "/uploads/..%2F..%2Fx"},
+		{"POST", "/api/rooms/" + ridA + "/uploads/short/done"},
+		{"DELETE", "/api/rooms/" + ridA + "/uploads/short"},
 		{"GET", "/api/rooms/bad/files/" + good},
 		{"GET", "/api/rooms/" + ridA + "/files/short"},
 		{"GET", "/api/rooms/" + ridA + "/files/..%2F..%2Fetc%2Fpasswd"},
@@ -325,26 +395,30 @@ func TestBadIdsAreRejectedWithoutTouchingDisk(t *testing.T) {
 	}
 }
 
-func TestBadMetaIs400(t *testing.T) {
+func TestBadCreateFieldsAre400(t *testing.T) {
 	e := newEnv(t)
-	for name, m := range map[string]string{
-		"missing":   "",
-		"too long":  strings.Repeat("a", 2049),
-		"bad chars": "not base64!",
-		"padding":   "YQ==",
-	} {
-		resp := e.do("POST", "/api/rooms/"+ridA+"/files", strings.NewReader("x"), map[string]string{"X-Meta": m})
+	cases := map[string]string{
+		"missing meta":  `{"size":1,"chunk":65564}`,
+		"long meta":     fmt.Sprintf(`{"size":1,"chunk":65564,"meta":%q}`, strings.Repeat("a", 2049)),
+		"bad chars":     `{"size":1,"chunk":65564,"meta":"not base64!"}`,
+		"padding":       `{"size":1,"chunk":65564,"meta":"YQ=="}`,
+		"zero size":     `{"size":0,"chunk":65564,"meta":"YQ"}`,
+		"negative size": `{"size":-5,"chunk":65564,"meta":"YQ"}`,
+		"small chunk":   `{"size":1,"chunk":65563,"meta":"YQ"}`,
+		"big chunk":     `{"size":1,"chunk":16777245,"meta":"YQ"}`,
+		"not json":      `size=1`,
+	}
+	for name, body := range cases {
+		resp := e.do("POST", "/api/rooms/"+ridA+"/uploads", strings.NewReader(body), nil)
 		if resp.StatusCode != http.StatusBadRequest {
 			t.Errorf("%s: status = %d, want 400", name, resp.StatusCode)
 		}
 	}
-	// the limit itself is allowed
-	resp := e.do("POST", "/api/rooms/"+ridA+"/files", strings.NewReader("x"), map[string]string{"X-Meta": strings.Repeat("a", 2048)})
-	if resp.StatusCode != http.StatusCreated {
-		t.Errorf("2048 byte meta: status = %d, want 201", resp.StatusCode)
-	}
-	if names := e.onDisk(); len(names) != 1 {
-		t.Errorf("data dir = %v, want 1 blob", names)
+	// the limits themselves are allowed
+	for _, c := range []int64{minChunk, maxChunk} {
+		if resp := e.create(ridA, 1, c, strings.Repeat("a", 2048)); resp.StatusCode != http.StatusCreated {
+			t.Errorf("chunk %d: status = %d, want 201", c, resp.StatusCode)
+		}
 	}
 }
 
@@ -353,9 +427,9 @@ func TestForeignOriginIs403(t *testing.T) {
 	id := e.mustUpload(ridA, []byte("data"))
 	host := strings.TrimPrefix(e.srv.URL, "http://")
 
-	bad := map[string]string{"Origin": "https://evil.example", "X-Meta": meta}
-	if r := e.do("POST", "/api/rooms/"+ridA+"/files", strings.NewReader("x"), bad); r.StatusCode != http.StatusForbidden {
-		t.Errorf("upload = %d, want 403", r.StatusCode)
+	bad := map[string]string{"Origin": "https://evil.example"}
+	if r := e.do("POST", "/api/rooms/"+ridA+"/uploads", strings.NewReader(`{"size":1,"chunk":65564,"meta":"YQ"}`), bad); r.StatusCode != http.StatusForbidden {
+		t.Errorf("create upload = %d, want 403", r.StatusCode)
 	}
 	if r := e.do("GET", "/api/rooms/"+ridA+"/files/"+id, nil, bad); r.StatusCode != http.StatusForbidden {
 		t.Errorf("download = %d, want 403", r.StatusCode)
@@ -457,14 +531,41 @@ func TestUploadToRoomWithoutLiveClientIs404(t *testing.T) {
 
 func TestMissingContentLengthIs411(t *testing.T) {
 	e := newEnv(t)
-	body := io.NopCloser(strings.NewReader("x"))
-	resp := e.do("POST", "/api/rooms/"+ridA+"/files", body, map[string]string{"X-Meta": meta})
+	uid := e.mustCreate(ridA, 10)
+	body := io.NopCloser(strings.NewReader("0123456789"))
+	resp := e.do("PUT", "/api/rooms/"+ridA+"/uploads/"+uid+"/chunks/0", body, nil)
 	if resp.StatusCode != http.StatusLengthRequired {
 		t.Errorf("status = %d, want 411", resp.StatusCode)
 	}
-	if names := e.onDisk(); len(names) != 0 {
-		t.Errorf("data dir = %v, want empty", names)
+	if got := e.have(ridA, uid); len(got) != 0 {
+		t.Errorf("have = %v, want none", got)
 	}
+}
+
+func (e *env) have(rid, uid string) []int {
+	e.t.Helper()
+	resp := e.do("GET", "/api/rooms/"+rid+"/uploads/"+uid, nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		e.t.Fatalf("have status = %d", resp.StatusCode)
+	}
+	var out struct{ Have []int }
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		e.t.Fatal(err)
+	}
+	return out.Have
+}
+
+// state reports open sessions, their key slots and chunk bodies.
+func (e *env) state() (sessions, slots, bodies int) {
+	e.store.mu.Lock()
+	defer e.store.mu.Unlock()
+	for _, n := range e.store.uploads {
+		slots += n
+	}
+	for _, n := range e.store.bodies {
+		bodies += n
+	}
+	return len(e.store.sessions), slots, bodies
 }
 
 func (e *env) pendingState() (int, int64) {
@@ -496,46 +597,19 @@ func TestGlobalByteCapIs507AndReleases(t *testing.T) {
 	}
 }
 
-func TestInFlightUploadHoldsItsBytes(t *testing.T) {
+func TestOpenSessionHoldsItsBytes(t *testing.T) {
 	e := newEnv(t)
 	e.store.MaxStorage = 10
-	pr, pw := io.Pipe()
-	req, err := http.NewRequest("POST", e.srv.URL+"/api/rooms/"+ridA+"/files", pr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.ContentLength = 8
-	req.Header.Set("X-Meta", meta)
-	done := make(chan *http.Response, 1)
-	go func() {
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Error(err)
-			done <- nil
-			return
-		}
-		done <- resp
-	}()
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		if n, _ := e.pendingState(); n == 1 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("upload never reserved its slot")
-		}
-		time.Sleep(time.Millisecond)
-	}
+	uid := e.mustCreate(ridA, 8)
 	if resp := e.upload(ridB, make([]byte, 5)); resp.StatusCode != http.StatusInsufficientStorage {
 		t.Errorf("status = %d, want 507 while 8 bytes are reserved", resp.StatusCode)
 	}
-	pw.Write(make([]byte, 8))
-	pw.Close()
-	if resp := <-done; resp != nil {
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusCreated {
-			t.Errorf("held upload status = %d, want 201", resp.StatusCode)
-		}
+	e.mustPut(ridA, uid, 0, make([]byte, 8))
+	if resp := e.done(ridA, uid); resp.StatusCode != http.StatusCreated {
+		t.Errorf("done status = %d, want 201", resp.StatusCode)
+	}
+	if n, b := e.pendingState(); n != 0 || b != 0 {
+		t.Errorf("pending = %d, %d after done", n, b)
 	}
 }
 
@@ -614,60 +688,401 @@ func TestDownloadHasNosniff(t *testing.T) {
 	}
 }
 
-// slowUpload starts an upload whose body stays open until the returned
-// pipe is closed. The result arrives on the channel.
-func (e *env) slowUpload(rid string, size int64) (*io.PipeWriter, <-chan *http.Response) {
-	e.t.Helper()
-	pr, pw := io.Pipe()
-	req, err := http.NewRequest("POST", e.srv.URL+"/api/rooms/"+rid+"/files", pr)
-	if err != nil {
-		e.t.Fatal(err)
+func pattern(n int) []byte {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = byte(i*31 + i>>8)
 	}
-	req.ContentLength = size
-	req.Header.Set("X-Meta", meta)
-	done := make(chan *http.Response, 1)
-	go func() {
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			e.t.Error(err)
-			done <- nil
-			return
-		}
-		done <- resp
-	}()
-	return pw, done
+	return b
 }
 
-func (e *env) waitPending(n int) {
+func TestChunksOutOfOrderThenDoneIsIdentical(t *testing.T) {
+	e := newEnv(t)
+	data := pattern(2*sc + 1234)
+	uid := e.mustCreate(ridA, int64(len(data)))
+	for _, n := range []int{2, 0, 1} {
+		e.mustPut(ridA, uid, n, chunkOf(data, n))
+	}
+	if got := e.have(ridA, uid); len(got) != 3 || got[0] != 0 || got[1] != 1 || got[2] != 2 {
+		t.Errorf("have = %v, want [0 1 2]", got)
+	}
+	resp := e.done(ridA, uid)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("done status = %d, want 201", resp.StatusCode)
+	}
+	var out struct{ ID string }
+	json.NewDecoder(resp.Body).Decode(&out)
+	if out.ID != uid {
+		t.Errorf("file id = %q, want the upload id %q", out.ID, uid)
+	}
+	got, _ := io.ReadAll(e.get(ridA, out.ID).Body)
+	if !bytes.Equal(got, data) {
+		t.Error("downloaded bytes differ from uploaded bytes")
+	}
+	if names := e.onDisk(); len(names) != 1 || names[0] != out.ID {
+		t.Errorf("data dir = %v, want only the blob", names)
+	}
+	list := e.store.List(ridA)
+	if len(list) != 1 || list[0].Size != int64(len(data)) || list[0].Meta != meta {
+		t.Errorf("list = %+v", list)
+	}
+	if n, b := e.pendingState(); n != 0 || b != 0 {
+		t.Errorf("pending = %d, %d after done", n, b)
+	}
+	if s, k, _ := e.state(); s != 0 || k != 0 {
+		t.Errorf("sessions = %d, key slots = %d after done", s, k)
+	}
+}
+
+func TestDuplicateChunkOverwrites(t *testing.T) {
+	e := newEnv(t)
+	data := pattern(sc + 10)
+	uid := e.mustCreate(ridA, int64(len(data)))
+	e.mustPut(ridA, uid, 0, make([]byte, sc))
+	e.mustPut(ridA, uid, 0, chunkOf(data, 0))
+	e.mustPut(ridA, uid, 1, chunkOf(data, 1))
+	if got := e.have(ridA, uid); len(got) != 2 {
+		t.Errorf("have = %v, want 2 entries", got)
+	}
+	if r := e.done(ridA, uid); r.StatusCode != http.StatusCreated {
+		t.Fatalf("done status = %d", r.StatusCode)
+	}
+	got, _ := io.ReadAll(e.get(ridA, uid).Body)
+	if !bytes.Equal(got, data) {
+		t.Error("the resent chunk did not replace the first copy")
+	}
+}
+
+func TestWrongChunkLengthsAreRefused(t *testing.T) {
+	e := newEnv(t)
+	uid := e.mustCreate(ridA, 2*sc+100) // chunks of sc, sc, 100
+	cases := []struct {
+		name string
+		n    int
+		len  int
+		want int
+	}{
+		{"short", 0, sc - 1, http.StatusBadRequest},
+		{"long", 0, sc + 1, http.StatusRequestEntityTooLarge},
+		{"empty", 1, 0, http.StatusBadRequest},
+		{"last too long", 2, 101, http.StatusRequestEntityTooLarge},
+		{"last too short", 2, 99, http.StatusBadRequest},
+		{"last at full size", 2, sc, http.StatusRequestEntityTooLarge},
+	}
+	for _, c := range cases {
+		if resp := e.put(ridA, uid, c.n, make([]byte, c.len)); resp.StatusCode != c.want {
+			t.Errorf("%s: status = %d, want %d", c.name, resp.StatusCode, c.want)
+		}
+	}
+	if got := e.have(ridA, uid); len(got) != 0 {
+		t.Errorf("have = %v, want none after refused chunks", got)
+	}
+	e.mustPut(ridA, uid, 2, make([]byte, 100))
+}
+
+func TestChunkNumberOutOfRangeIs400(t *testing.T) {
+	e := newEnv(t)
+	uid := e.mustCreate(ridA, sc+1)
+	for _, n := range []string{"2", "-1", "x", "99999999999999999999"} {
+		resp := e.do("PUT", "/api/rooms/"+ridA+"/uploads/"+uid+"/chunks/"+n, bytes.NewReader(make([]byte, 1)), nil)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("chunk %s: status = %d, want 400", n, resp.StatusCode)
+		}
+	}
+}
+
+func (e *env) waitState(ok func(sessions, slots, bodies int) bool) {
 	e.t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
 	for {
-		if got, _ := e.pendingState(); got == n {
+		s, k, b := e.state()
+		if ok(s, k, b) {
 			return
 		}
 		if time.Now().After(deadline) {
-			e.t.Fatalf("pending uploads never reached %d", n)
+			e.t.Fatalf("state never settled: %d sessions, %d slots, %d bodies", s, k, b)
 		}
 		time.Sleep(time.Millisecond)
 	}
 }
 
-func TestRoomGoneBeforeCommitIs404AndReleases(t *testing.T) {
+func TestShortBodyLeavesChunkMissing(t *testing.T) {
 	e := newEnv(t)
-	pw, done := e.slowUpload(ridA, 8)
-	e.waitPending(1)
-	e.mu.Lock()
-	e.offline[ridA] = true
-	e.mu.Unlock()
-	pw.Write(make([]byte, 8))
-	pw.Close()
-	resp := <-done
-	if resp == nil {
-		t.Fatal("no response")
+	uid := e.mustCreate(ridA, 100)
+	pr, pw := io.Pipe()
+	req, _ := http.NewRequest("PUT", e.srv.URL+"/api/rooms/"+ridA+"/uploads/"+uid+"/chunks/0", pr)
+	req.ContentLength = 100
+	errc := make(chan error, 1)
+	go func() {
+		resp, err := http.DefaultClient.Do(req)
+		if err == nil {
+			resp.Body.Close()
+		}
+		errc <- err
+	}()
+	pw.Write(make([]byte, 40))
+	pw.CloseWithError(io.ErrUnexpectedEOF)
+	<-errc
+	if got := e.have(ridA, uid); len(got) != 0 {
+		t.Errorf("have = %v, want none after a cut body", got)
 	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("status = %d, want 404", resp.StatusCode)
+	if resp := e.done(ridA, uid); resp.StatusCode != http.StatusConflict {
+		t.Errorf("done status = %d, want 409", resp.StatusCode)
+	}
+}
+
+func TestDoneWithMissingChunkIs409(t *testing.T) {
+	e := newEnv(t)
+	uid := e.mustCreate(ridA, 2*sc)
+	e.mustPut(ridA, uid, 1, make([]byte, sc))
+	if resp := e.done(ridA, uid); resp.StatusCode != http.StatusConflict {
+		t.Fatalf("done status = %d, want 409", resp.StatusCode)
+	}
+	if len(e.store.List(ridA)) != 0 || len(e.gotEvents()) != 0 {
+		t.Error("a file or event appeared for an incomplete upload")
+	}
+	// the session survives, and the missing chunk completes it
+	e.mustPut(ridA, uid, 0, make([]byte, sc))
+	if resp := e.done(ridA, uid); resp.StatusCode != http.StatusCreated {
+		t.Errorf("done after the last chunk = %d, want 201", resp.StatusCode)
+	}
+	if ev := e.gotEvents(); len(ev) != 1 || ev[0].typ != "file" || ev[0].rid != ridA {
+		t.Errorf("events = %+v, want one file event", ev)
+	}
+}
+
+func TestCancelFreesReservationAndKeySlot(t *testing.T) {
+	e := newEnv(t)
+	e.store.KeyOf = func(r *http.Request) string { return "k" }
+	e.store.MaxFiles = 1
+	uid := e.mustCreate(ridA, 50)
+	e.mustPut(ridA, uid, 0, make([]byte, 50))
+	if s, k, _ := e.state(); s != 1 || k != 1 {
+		t.Fatalf("sessions = %d, slots = %d, want 1 and 1", s, k)
+	}
+	if resp := e.create(ridA, 50, sc, meta); resp.StatusCode != http.StatusInsufficientStorage {
+		t.Errorf("second create = %d, want 507 while the first holds the slot", resp.StatusCode)
+	}
+	resp := e.do("DELETE", "/api/rooms/"+ridA+"/uploads/"+uid, nil, nil)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("cancel status = %d, want 204", resp.StatusCode)
+	}
+	if n, b := e.pendingState(); n != 0 || b != 0 {
+		t.Errorf("pending = %d, %d after cancel", n, b)
+	}
+	if s, k, _ := e.state(); s != 0 || k != 0 {
+		t.Errorf("sessions = %d, slots = %d after cancel", s, k)
+	}
+	if names := e.onDisk(); len(names) != 0 {
+		t.Errorf("data dir = %v, want empty", names)
+	}
+	if r := e.do("DELETE", "/api/rooms/"+ridA+"/uploads/"+uid, nil, nil); r.StatusCode != http.StatusNotFound {
+		t.Errorf("second cancel = %d, want 404", r.StatusCode)
+	}
+	e.mustUpload(ridA, []byte("fits again"))
+}
+
+func TestIdleSessionIsSwept(t *testing.T) {
+	e := newEnv(t)
+	e.store.KeyOf = func(r *http.Request) string { return "k" }
+	e.store.UploadIdle = time.Hour
+	uid := e.mustCreate(ridA, 2*sc)
+	e.mustPut(ridA, uid, 0, make([]byte, sc))
+
+	e.clock.advance(59 * time.Minute)
+	e.store.Sweep()
+	if s, _, _ := e.state(); s != 1 {
+		t.Fatal("session dropped before it was idle for an hour")
+	}
+	// a chunk counts as activity
+	e.mustPut(ridA, uid, 1, make([]byte, sc))
+	e.clock.advance(59 * time.Minute)
+	e.store.Sweep()
+	if s, _, _ := e.state(); s != 1 {
+		t.Fatal("a chunk did not reset the idle timer")
+	}
+	e.clock.advance(time.Minute)
+	e.store.Sweep()
+	if s, k, _ := e.state(); s != 0 || k != 0 {
+		t.Errorf("sessions = %d, slots = %d after the sweep", s, k)
+	}
+	if n, b := e.pendingState(); n != 0 || b != 0 {
+		t.Errorf("pending = %d, %d after the sweep", n, b)
+	}
+	if names := e.onDisk(); len(names) != 0 {
+		t.Errorf("data dir = %v, want empty", names)
+	}
+	if r := e.put(ridA, uid, 0, make([]byte, sc)); r.StatusCode != http.StatusNotFound {
+		t.Errorf("put after sweep = %d, want 404", r.StatusCode)
+	}
+	if r := e.done(ridA, uid); r.StatusCode != http.StatusNotFound {
+		t.Errorf("done after sweep = %d, want 404", r.StatusCode)
+	}
+	e.store.mu.Lock()
+	_, room := e.store.rooms[ridA]
+	e.store.mu.Unlock()
+	if room {
+		t.Error("empty room entry kept after the sweep")
+	}
+}
+
+func TestSessionCaps(t *testing.T) {
+	e := newEnv(t)
+	e.store.MaxTotal = 100
+	e.store.MaxStorage = 150
+	e.store.MaxFiles = 2
+	e.mustCreate(ridA, 60)
+	if r := e.create(ridA, 41, sc, meta); r.StatusCode != http.StatusInsufficientStorage {
+		t.Errorf("room bytes: status = %d, want 507", r.StatusCode)
+	}
+	e.mustCreate(ridA, 40)
+	if r := e.create(ridA, 1, sc, meta); r.StatusCode != http.StatusInsufficientStorage {
+		t.Errorf("room files: status = %d, want 507", r.StatusCode)
+	}
+	e.mustCreate(ridB, 50)
+	if r := e.create(ridB, 1, sc, meta); r.StatusCode != http.StatusInsufficientStorage {
+		t.Errorf("storage: status = %d, want 507", r.StatusCode)
+	}
+	if n, b := e.pendingState(); n != 3 || b != 150 {
+		t.Errorf("pending = %d, %d, want 3 and 150", n, b)
+	}
+}
+
+func TestSessionsPerKeyAreLimited(t *testing.T) {
+	e := newEnv(t)
+	e.store.KeyOf = func(r *http.Request) string { return r.Header.Get("X-Key") }
+	mk := func(key string) *http.Response {
+		return e.do("POST", "/api/rooms/"+ridA+"/uploads",
+			strings.NewReader(fmt.Sprintf(`{"size":1,"chunk":%d,"meta":"YQ"}`, sc)), map[string]string{"X-Key": key})
+	}
+	var first string
+	for i := 0; i < DefaultMaxUploadsPerKey; i++ {
+		r := mk("k")
+		if r.StatusCode != http.StatusCreated {
+			t.Fatalf("create %d = %d", i, r.StatusCode)
+		}
+		if i == 0 {
+			var out struct{ ID string }
+			json.NewDecoder(r.Body).Decode(&out)
+			first = out.ID
+		}
+	}
+	if r := mk("k"); r.StatusCode != http.StatusTooManyRequests {
+		t.Errorf("5th create = %d, want 429", r.StatusCode)
+	}
+	if n, _ := e.pendingState(); n != DefaultMaxUploadsPerKey {
+		t.Errorf("pending = %d, a refused create must not reserve", n)
+	}
+	if r := mk("other"); r.StatusCode != http.StatusCreated {
+		t.Errorf("other key = %d, want 201", r.StatusCode)
+	}
+	e.do("DELETE", "/api/rooms/"+ridA+"/uploads/"+first, nil, nil)
+	if r := mk("k"); r.StatusCode != http.StatusCreated {
+		t.Errorf("create after a cancel = %d, want 201", r.StatusCode)
+	}
+}
+
+func TestChunkBodiesPerKeyAreLimited(t *testing.T) {
+	e := newEnv(t)
+	e.store.KeyOf = func(r *http.Request) string { return "k" }
+	e.store.MaxUploadsPerKey = 10
+	e.store.MaxBodiesPerKey = 2
+	uid := e.mustCreate(ridA, 3*sc)
+	var pws []*io.PipeWriter
+	var dones []chan error
+	for n := 0; n < 2; n++ {
+		pr, pw := io.Pipe()
+		req, _ := http.NewRequest("PUT", fmt.Sprintf("%s/api/rooms/%s/uploads/%s/chunks/%d", e.srv.URL, ridA, uid, n), pr)
+		req.ContentLength = sc
+		ch := make(chan error, 1)
+		go func() {
+			resp, err := http.DefaultClient.Do(req)
+			if err == nil {
+				resp.Body.Close()
+			}
+			ch <- err
+		}()
+		pws, dones = append(pws, pw), append(dones, ch)
+	}
+	e.waitState(func(_, _, bodies int) bool { return bodies == 2 })
+	if r := e.put(ridA, uid, 2, make([]byte, sc)); r.StatusCode != http.StatusTooManyRequests {
+		t.Errorf("third body = %d, want 429", r.StatusCode)
+	}
+	for i, pw := range pws {
+		pw.Write(make([]byte, sc))
+		pw.Close()
+		if err := <-dones[i]; err != nil {
+			t.Error(err)
+		}
+	}
+	e.waitState(func(_, _, bodies int) bool { return bodies == 0 })
+	e.mustPut(ridA, uid, 2, make([]byte, sc))
+}
+
+func TestUploadOfAnotherRoomIs404(t *testing.T) {
+	e := newEnv(t)
+	uid := e.mustCreate(ridA, 10)
+	e.mustPut(ridA, uid, 0, make([]byte, 10))
+	if r := e.put(ridB, uid, 0, make([]byte, 10)); r.StatusCode != http.StatusNotFound {
+		t.Errorf("put = %d, want 404", r.StatusCode)
+	}
+	if r := e.do("GET", "/api/rooms/"+ridB+"/uploads/"+uid, nil, nil); r.StatusCode != http.StatusNotFound {
+		t.Errorf("have = %d, want 404", r.StatusCode)
+	}
+	if r := e.done(ridB, uid); r.StatusCode != http.StatusNotFound {
+		t.Errorf("done = %d, want 404", r.StatusCode)
+	}
+	if r := e.do("DELETE", "/api/rooms/"+ridB+"/uploads/"+uid, nil, nil); r.StatusCode != http.StatusNotFound {
+		t.Errorf("cancel = %d, want 404", r.StatusCode)
+	}
+	if r := e.done(ridA, uid); r.StatusCode != http.StatusCreated {
+		t.Errorf("owner done = %d, want 201 after the foreign attempts", r.StatusCode)
+	}
+}
+
+func TestPutAfterDoneIs404AndDoesNotChangeTheFile(t *testing.T) {
+	e := newEnv(t)
+	data := pattern(100)
+	uid := e.mustCreate(ridA, 100)
+	e.mustPut(ridA, uid, 0, data)
+	if r := e.done(ridA, uid); r.StatusCode != http.StatusCreated {
+		t.Fatalf("done = %d", r.StatusCode)
+	}
+	if r := e.put(ridA, uid, 0, make([]byte, 100)); r.StatusCode != http.StatusNotFound {
+		t.Errorf("put after done = %d, want 404", r.StatusCode)
+	}
+	if r := e.done(ridA, uid); r.StatusCode != http.StatusNotFound {
+		t.Errorf("second done = %d, want 404", r.StatusCode)
+	}
+	got, _ := io.ReadAll(e.get(ridA, uid).Body)
+	if !bytes.Equal(got, data) {
+		t.Error("a late chunk changed the committed file")
+	}
+}
+
+func TestRoomGoneAtCreateIs404(t *testing.T) {
+	e := newEnv(t)
+	e.setOffline(ridA, true)
+	if r := e.create(ridA, 10, sc, meta); r.StatusCode != http.StatusNotFound {
+		t.Errorf("create = %d, want 404", r.StatusCode)
+	}
+	if n, b := e.pendingState(); n != 0 || b != 0 {
+		t.Errorf("pending = %d, %d", n, b)
+	}
+	e.store.Live = nil
+	if r := e.create(ridB, 10, sc, meta); r.StatusCode != http.StatusNotFound {
+		t.Errorf("nil Live: create = %d, want 404", r.StatusCode)
+	}
+}
+
+func TestRoomGoneBeforeDoneIs404AndReleases(t *testing.T) {
+	e := newEnv(t)
+	e.store.KeyOf = func(r *http.Request) string { return "k" }
+	uid := e.mustCreate(ridA, 8)
+	e.mustPut(ridA, uid, 0, make([]byte, 8))
+	e.setOffline(ridA, true)
+	if r := e.done(ridA, uid); r.StatusCode != http.StatusNotFound {
+		t.Fatalf("done = %d, want 404", r.StatusCode)
 	}
 	if n := len(e.store.List(ridA)); n != 0 {
 		t.Errorf("%d files listed, want none", n)
@@ -675,41 +1090,93 @@ func TestRoomGoneBeforeCommitIs404AndReleases(t *testing.T) {
 	if n, b := e.pendingState(); n != 0 || b != 0 {
 		t.Errorf("reservation left: %d uploads, %d bytes", n, b)
 	}
-	list, err := os.ReadDir(e.dir)
-	if err != nil {
-		t.Fatal(err)
+	if s, k, _ := e.state(); s != 0 || k != 0 {
+		t.Errorf("sessions = %d, slots = %d", s, k)
 	}
-	if len(list) != 0 {
-		t.Errorf("data dir has %d entries, want none", len(list))
+	if names := e.onDisk(); len(names) != 0 {
+		t.Errorf("data dir = %v, want empty", names)
+	}
+	if len(e.gotEvents()) != 0 {
+		t.Error("an event was sent for a dropped upload")
 	}
 }
 
-func TestUploadsPerKeyAreLimitedTo4(t *testing.T) {
+func TestRangeDownloadReturnsExactChunk(t *testing.T) {
 	e := newEnv(t)
-	e.store.KeyOf = func(r *http.Request) string { return r.Header.Get("X-Key") }
-	var writers []*io.PipeWriter
-	var dones []<-chan *http.Response
-	for i := 0; i < DefaultMaxUploadsPerKey; i++ {
-		pw, done := e.slowUpload(ridA, 1)
-		writers, dones = append(writers, pw), append(dones, done)
+	data := pattern(3*sc + 77)
+	id := e.mustUpload(ridA, data)
+	hdr := map[string]string{"Range": fmt.Sprintf("bytes=%d-%d", sc, 2*sc-1)}
+	resp := e.do("GET", "/api/rooms/"+ridA+"/files/"+id, nil, hdr)
+	if resp.StatusCode != http.StatusPartialContent {
+		t.Fatalf("status = %d, want 206", resp.StatusCode)
 	}
-	e.waitPending(DefaultMaxUploadsPerKey)
-	if resp := e.upload(ridA, []byte("x")); resp.StatusCode != http.StatusTooManyRequests {
-		t.Errorf("5th upload status = %d, want 429", resp.StatusCode)
+	got, _ := io.ReadAll(resp.Body)
+	if !bytes.Equal(got, data[sc:2*sc]) {
+		t.Error("range bytes differ")
 	}
-	other := e.do("POST", "/api/rooms/"+ridB+"/files", bytes.NewReader([]byte("x")),
-		map[string]string{"X-Meta": meta, "X-Key": "other"})
-	if other.StatusCode != http.StatusCreated {
-		t.Errorf("other key status = %d, want 201", other.StatusCode)
+	if cr := resp.Header.Get("Content-Range"); cr != fmt.Sprintf("bytes %d-%d/%d", sc, 2*sc-1, len(data)) {
+		t.Errorf("Content-Range = %q", cr)
 	}
-	for i, pw := range writers {
-		pw.Write([]byte("x"))
-		pw.Close()
-		if r := <-dones[i]; r != nil {
-			r.Body.Close()
+	for k, want := range map[string]string{
+		"Content-Type": "application/octet-stream", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+	} {
+		if got := resp.Header.Get(k); got != want {
+			t.Errorf("%s = %q, want %q", k, got, want)
 		}
 	}
-	if resp := e.upload(ridA, []byte("x")); resp.StatusCode != http.StatusCreated {
-		t.Errorf("upload after release status = %d, want 201", resp.StatusCode)
+	if cd := resp.Header.Get("Content-Disposition"); cd != "" {
+		t.Errorf("Content-Disposition = %q, want none", cd)
+	}
+	// the short last chunk
+	hdr = map[string]string{"Range": fmt.Sprintf("bytes=%d-%d", 3*sc, len(data)-1)}
+	resp = e.do("GET", "/api/rooms/"+ridA+"/files/"+id, nil, hdr)
+	got, _ = io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusPartialContent || !bytes.Equal(got, data[3*sc:]) {
+		t.Errorf("last chunk: status = %d, %d bytes", resp.StatusCode, len(got))
+	}
+	hdr = map[string]string{"Range": "bytes=0-1,5-6"}
+	if r := e.do("GET", "/api/rooms/"+ridA+"/files/"+id, nil, hdr); r.StatusCode != http.StatusRequestedRangeNotSatisfiable {
+		t.Errorf("two ranges = %d, want 416", r.StatusCode)
+	}
+	hdr = map[string]string{"Range": fmt.Sprintf("bytes=%d-", len(data))}
+	if r := e.do("GET", "/api/rooms/"+ridA+"/files/"+id, nil, hdr); r.StatusCode != http.StatusRequestedRangeNotSatisfiable {
+		t.Errorf("past the end = %d, want 416", r.StatusCode)
+	}
+}
+
+func TestFreeDiskCheck(t *testing.T) {
+	e := newEnv(t)
+	const size = 1000
+	e.store.freeSpace = func(string) (int64, error) { return size + diskMargin - 1, nil }
+	if r := e.create(ridA, size, sc, meta); r.StatusCode != http.StatusInsufficientStorage {
+		t.Errorf("one byte short: status = %d, want 507", r.StatusCode)
+	}
+	if n, b := e.pendingState(); n != 0 || b != 0 {
+		t.Errorf("pending = %d, %d after a refusal", n, b)
+	}
+	e.store.freeSpace = func(string) (int64, error) { return size + diskMargin, nil }
+	e.mustCreate(ridA, size)
+	// the first reservation counts against the free space of the second
+	if r := e.create(ridA, size, sc, meta); r.StatusCode != http.StatusInsufficientStorage {
+		t.Errorf("second session: status = %d, want 507", r.StatusCode)
+	}
+	e.store.freeSpace = func(string) (int64, error) { return 0, errors.New("boom") }
+	if r := e.create(ridB, size, sc, meta); r.StatusCode != http.StatusInternalServerError {
+		t.Errorf("statfs error: status = %d, want 500", r.StatusCode)
+	}
+}
+
+func TestRealFreeSpaceIsPositive(t *testing.T) {
+	n, err := freeSpace(t.TempDir())
+	if err != nil || n <= 0 {
+		t.Errorf("freeSpace = %d, %v", n, err)
+	}
+}
+
+func TestOldPostFilesRouteIsGone(t *testing.T) {
+	e := newEnv(t)
+	resp := e.do("POST", "/api/rooms/"+ridA+"/files", strings.NewReader("x"), map[string]string{"X-Meta": meta})
+	if resp.StatusCode != http.StatusNotFound && resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Errorf("status = %d, want 404 or 405", resp.StatusCode)
 	}
 }
