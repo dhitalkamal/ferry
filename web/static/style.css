@@ -115,6 +115,16 @@ h1 { font-size: 34px; font-weight: 700; letter-spacing: 0.2px; margin: 0; }
 .dev-form input { min-height: 40px; padding: 0 12px; border-radius: 10px; background: var(--fill); font: inherit; color: inherit; border: 0; width: 180px; max-width: 100%; }
 .dev-list { list-style: none; margin: 8px 0 10px; padding: 0; color: var(--text); font-size: 16px; }
 .dev-list li { padding: 8px 0; border-top: 1px solid var(--fill); overflow-wrap: anywhere; }
+.switch-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-top: 1px solid var(--fill); cursor: pointer; }
+.switch-text { display: flex; flex-direction: column; gap: 2px; font-size: 16px; color: var(--text); }
+.switch-hint { font-size: 13px; color: var(--text2); }
+/* an iOS-style switch drawn on the native checkbox, so it keeps keyboard and screen reader behavior */
+.switch-row input { appearance: none; -webkit-appearance: none; flex: none; position: relative; width: 51px; height: 31px; margin: 0; border-radius: 16px; background: var(--fill); transition: background 0.2s; cursor: pointer; }
+.switch-row input::after { content: ""; position: absolute; top: 2px; left: 2px; width: 27px; height: 27px; border-radius: 50%; background: #fff; box-shadow: 0 2px 4px rgba(0, 0, 0, 0.25); transition: transform 0.2s; }
+.switch-row input:checked { background: #34c759; }
+.switch-row input:checked::after { transform: translateX(20px); }
+@media (prefers-color-scheme: dark) { .switch-row input:checked { background: #30d158; } }
+@media (prefers-reduced-motion: reduce) { .switch-row input, .switch-row input::after { transition: none; } }
 .text-btn { color: var(--accent); font-size: 15px; padding: 2px 6px; border-radius: 6px; }
 .text-btn:hover { background: var(--accent-soft); }
 .head-actions { display: flex; align-items: center; gap: 8px; min-height: 41px; }

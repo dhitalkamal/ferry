@@ -36,6 +36,9 @@ type Message struct {
 	From string `json:"from"`
 	Data string `json:"data"`
 	To   string `json:"to,omitempty"`
+	// Via is set by the server on a relayed key-request: "net" when the
+	// requester joined by its address, empty when by room id or code.
+	Via string `json:"via,omitempty"`
 }
 
 type client struct {
@@ -43,6 +46,7 @@ type client struct {
 	send   chan []byte
 	cancel context.CancelFunc
 	conn   *websocket.Conn
+	byAddr bool // joined the network room of its address, not by room id or code
 }
 
 type room struct {
@@ -302,6 +306,11 @@ func (h *Hub) relay(key string, from *client, raw []byte) {
 		return
 	}
 	m.From = from.id
+	// never trust a client's own via
+	m.Via = ""
+	if m.Type == "key-request" && from.byAddr {
+		m.Via = "net"
+	}
 	to := m.To
 	if !directed(m.Type) {
 		m.To = ""
@@ -450,7 +459,7 @@ func (h *Hub) serve(parent context.Context, conn *websocket.Conn, rid, netKey st
 	conn.SetReadLimit(readLimit)
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
-	c := &client{id: id, send: make(chan []byte, sendBuffer), cancel: cancel, conn: conn}
+	c := &client{id: id, send: make(chan []byte, sendBuffer), cancel: cancel, conn: conn, byAddr: rid == ""}
 	if !h.track(c) {
 		conn.Close(websocket.StatusGoingAway, "server shutting down")
 		return

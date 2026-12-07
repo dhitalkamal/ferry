@@ -167,3 +167,40 @@ func TestOfferAndRevealNotReplayed(t *testing.T) {
 	late.expectNoType(t, "key-reveal")
 	late.expectNoType(t, "text")
 }
+
+// via tells a key holder how the requester got into the room. Only a client
+// that joined by its address gets "net"; whatever a client sends is replaced.
+func TestKeyRequestViaOnlyForAddressJoins(t *testing.T) {
+	e := newEnv(t)
+	a := e.dial("ip:1")
+	b := e.dial("ip:1")
+	b.send(t, Message{Type: "key-request", Via: "forged", Data: "pub"})
+	if m := a.nextOfType(t, "key-request"); m.Via != "net" {
+		t.Errorf("address join: via = %q, want net", m.Via)
+	}
+
+	byID, status := e.dialQuery("ip:9", "?room="+a.rid)
+	if byID == nil {
+		t.Fatalf("room join refused: %d", status)
+	}
+	byID.send(t, Message{Type: "key-request", Via: "net", Data: "pub"})
+	if m := a.nextOfType(t, "key-request"); m.Via != "" {
+		t.Errorf("room id join: via = %q, want empty", m.Via)
+	}
+
+	a.send(t, Message{Type: "pair-create"})
+	code := a.nextOfType(t, "pair-code").Data
+	byCode, status := e.dialQuery("ip:2", "?code="+code)
+	if byCode == nil {
+		t.Fatalf("code join refused: %d", status)
+	}
+	byCode.send(t, Message{Type: "key-request", Via: "net", Data: "pub"})
+	if m := a.nextOfType(t, "key-request"); m.Via != "" {
+		t.Errorf("code join: via = %q, want empty", m.Via)
+	}
+
+	b.send(t, Message{Type: "text", Via: "net", Data: "hi"})
+	if m := a.nextOfType(t, "text"); m.Via != "" {
+		t.Errorf("text: via = %q, want empty", m.Via)
+	}
+}
