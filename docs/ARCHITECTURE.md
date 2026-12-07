@@ -52,6 +52,7 @@ Who does what:
 | `socket.ts` | WebSocket with reconnect and backoff. |
 | `crypto.ts` | AES-GCM, ECDH, HKDF, confirm code. No DOM, no network. |
 | `keyplan.ts` | One pure function: generate a key, ask for one, or wait. |
+| `autojoin.ts` | When a join skips the clicks: the `via` decision, the rate limit, the Ask setting, the "joined" notice. |
 | `files.ts` | Drop zone, file list, wiring of uploads and downloads. |
 | `chunks.ts` | The chunk format: sizes, additional data, seal and open one chunk. |
 | `uploader.ts` | Upload session client: 3 chunks in flight, retries, waiting for the network, resume. |
@@ -100,7 +101,7 @@ sequenceDiagram
   Note over B: decide(): peers > 1 so request
   Note over B: makeRequest (one-time ECDH pair pubB)
   B->>S: key-request (data = JSON {c: SHA-256(pubB), n: label})
-  S-->>A: key-request (from = B's id)
+  S-->>A: key-request (from = B's id, via = "net" because B joined by address)
   Note over A: OfferGate: only one offer at a time. Ignores further requests while one is outstanding (30 s without a reveal, then 3 s pause; 3 s pause after Deny)
   Note over A: makeRequest (fresh pair pubA), answers without a click
   A->>S: key-offer (to = B, data = pubA)
@@ -109,14 +110,21 @@ sequenceDiagram
   Note over B: remembers the id it revealed to
   B->>S: key-reveal (to = A, data = pubB)
   S-->>A: key-reveal (only A gets it)
-  Note over B: shows "Waiting for approval - code NNNN"
-  Note over A: drops it unless SHA-256(pubB) equals the commitment, then shows code NNNN with Approve and Deny
+  Note over B: shows "Joining your devices" with code NNNN
+  Note over A: drops it unless SHA-256(pubB) equals the commitment
+  Note over A: via is "net" and Ask is off: grants now (one per 10 s), says "B joined your devices". Otherwise: shows code NNNN with Approve and Deny
   A->>S: key-grant (to = B, data = wrapped room key)
   S-->>B: key-grant (only B gets it)
   Note over B: accepts only if from is A, openGrant unwraps the key
-  Note over A,B: user checks both screens show the same 4 digits
-  Note over B: "Yes, join": adopt key, save, decrypt latest text
+  Note over B: asked from the network room: adopt key at once, save, decrypt latest text
 ```
+
+Which steps need a person (`web/src/autojoin.ts`):
+
+- Holder side, `decide(net, ask, limiter)`: the server sets `via: "net"` on a relayed `key-request` only when the sender's WebSocket joined by address (`/ws` with no `?room` or `?code`), and clears any `via` a client sent. The holder grants without the Approve sheet when `via` is `"net"`, the device's "Ask before new devices join" switch (`ferry:ask-join` in `localStorage`, off by default) is off, and `AutoJoinLimiter` allows it (one per 10 s per device, shared by the main and the discovery holder). Anything else shows the Approve sheet as before. An older server sends no `via`, so every request asks.
+- Requester side, `acceptAuto`: a device that asked from the network room (not linked, not joining by code, no home) adopts the grant without "Same code on the other screen?". A code or link join still shows that check.
+- The exchange itself (commitment, reveal, one offer at a time) runs the same either way; only the clicks are skipped. Without the clicks the 4-digit code no longer stops a server in the middle, which is why "Ask" exists.
+- `JoinWatch` lets other devices in the room say "<name> joined your devices" for a name that first shows up 5 s or more after this device got the key, so devices already in the room are not announced.
 
 ### c. Linking by code and by QR link
 
@@ -143,7 +151,7 @@ sequenceDiagram
 
 After a device gets the room key (it made it, it received a grant, or it opened a QR link), it saves `{rid, key}` as its home in `localStorage` (`ferry:home`). The last one wins. On the next visit the page opens `/ws?room=<home rid>` and uses the stored key, with no code and no approval. A `?room=` join creates the room if it is empty, so this works after a restart or after everyone left.
 
-While a device sits in its home room it also keeps one second WebSocket to the network room (`/ws`, no query), called the discovery connection. That socket never sends or shows text, files or names. It only answers key requests as a holder, with the same commit-then-reveal rules, the same one-offer-at-a-time gate and the same Approve sheet as in (b). The one difference is the grant: the sealed box holds JSON `{"k": key, "r": home rid}` instead of the bare key. The new device, which sits in the network room with no key, opens it, saves `{r, k}` as its home and switches to `/ws?room=<r>`.
+While a device sits in its home room it also keeps one second WebSocket to the network room (`/ws`, no query), called the discovery connection. That socket never sends or shows text, files or names. It only answers key requests as a holder, with the same commit-then-reveal rules, the same one-offer-at-a-time gate and the same Approve decision as in (b): a request marked `via: "net"` joins by itself unless "Ask" is on. The one difference is the grant: the sealed box holds JSON `{"k": key, "r": home rid}` instead of the bare key. The new device, which sits in the network room with no key, opens it, saves `{r, k}` as its home and switches to `/ws?room=<r>`.
 
 ```mermaid
 sequenceDiagram
@@ -159,10 +167,10 @@ sequenceDiagram
   S-->>H: key-request (on the discovery socket)
   H->>S: key-offer (to N)
   N->>S: key-reveal (to H)
-  Note over H: checks the commitment, shows the code, user taps Approve
+  Note over H: checks the commitment, then grants (via "net", Ask off) or shows the code for Approve
   H->>S: key-grant (box = {k, r = H}, sealed with room id N as salt and AAD)
   S-->>N: key-grant
-  Note over N: user checks the code, "Yes, join"
+  Note over N: asked from the network room, so it adopts the grant without "Yes, join"
   Note over N: saves home {H, k}, then GET /ws?room=H
   S-->>N: hello (H)
 ```
@@ -284,7 +292,7 @@ Limits: 10 GiB plaintext per file, 20 GiB per room, 50 GiB per server, 20 files 
 
 ## 4. Wire messages
 
-All WebSocket messages are JSON: `{type, from, data, to?}`. The hub only reads `type` and `to`. It never opens `data`.
+All WebSocket messages are JSON: `{type, from, data, to?, via?}`. The hub only reads `type` and `to`, and sets `from` and `via`. It never opens `data`.
 
 | Type | Direction | Who receives it | Data |
 | --- | --- | --- | --- |
@@ -292,7 +300,7 @@ All WebSocket messages are JSON: `{type, from, data, to?}`. The hub only reads `
 | `files` | server to client | The joining client only | JSON list of file entries (`id`, `meta`, `size`, `expires`). |
 | `peers` | server to client | Everyone in the room, on each join or leave | Number of devices, as text. |
 | `text` | client to server to clients | Everyone in the room except the sender. The latest one is replayed to joiners. | Ciphertext (base64url of iv + AES-GCM) of JSON `{t, ts}`. Devices ignore a `ts` older than the newest one taken. |
-| `key-request` | client to server to clients | Everyone in the room except the sender. Not replayed. | JSON `{"c", "n"}`. `c` is the commitment: base64url of SHA-256 of the requester's one-time public key. `n` is the device name, max 32 characters. This label is not encrypted, so the server can read it. The approver treats it as untrusted text. |
+| `key-request` | client to server to clients | Everyone in the room except the sender. Not replayed. | JSON `{"c", "n"}`. `c` is the commitment: base64url of SHA-256 of the requester's one-time public key. `n` is the device name, max 32 characters. This label is not encrypted, so the server can read it. The approver treats it as untrusted text. The server adds `via: "net"` when the sender joined by address (no `?room` or `?code`). |
 | `presence` | client to server to clients | Everyone in the room except the sender. Relay only: never stored, never replayed to a late joiner. | Ciphertext (same format as `text`, additional data `<rid>:presence`) of JSON `{n}`, the sender's device name. Sent when the key is ready, when the name changes, and 300 ms after the peer count goes up. |
 | `left` | server to clients | Everyone still in the room, when a client disconnects | Empty. `from` is the id of the client that left, so others drop its name. Sent by the server only; a client cannot send it. |
 | `key-offer` | client to server to one client | Only the client named in `to` (same room, not the sender). Not replayed. | The offerer's fresh one-time public ECDH key (base64url). |
@@ -304,7 +312,7 @@ All WebSocket messages are JSON: `{type, from, data, to?}`. The hub only reads `
 | `file` | server to clients | Everyone in the room, including the uploader | One file entry as JSON, sent when an upload session is done. |
 | `file-gone` | server to clients | Everyone in the room | The file id. |
 
-Any other type sent by a client is dropped. The server replaces `from` with the sender's real id, so a client cannot fake it.
+Any other type sent by a client is dropped. The server replaces `from` with the sender's real id and sets `via` itself (empty on everything but a `key-request` from a client that joined by address), so a client cannot fake either.
 
 ## 5. Try it yourself
 
