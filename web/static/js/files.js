@@ -1,16 +1,37 @@
 import { GoneSet, Limiter, UserError, withinCap } from "./races.js";
-import { decryptBytes, decryptMeta, encryptBytes, encryptMeta, fileAad, newFid } from "./crypto.js";
-// the server limit is 25 MiB of ciphertext, and encryption adds iv + tag
-const SEAL_OVERHEAD = 12 + 16;
-export const MAX_FILE_BYTES = 25 * 1024 * 1024 - SEAL_OVERHEAD;
+import { decryptBytes, decryptMeta, fileAad, isChunked } from "./crypto.js";
+import { CHUNK_OVERHEAD, MAX_FILE_BYTES, openChunk } from "./chunks.js";
+import { UploadCancelled, uploadFile } from "./uploader.js";
+const SEAL_OVERHEAD = CHUNK_OVERHEAD;
 const MAX_NAME_CHARS = 200;
-const MAX_META_CHARS = 2048;
 export function formatSize(n) {
     if (n < 1024)
         return `${n} B`;
     if (n < 1024 * 1024)
         return `${(n / 1024).toFixed(1)} KiB`;
-    return `${(n / (1024 * 1024)).toFixed(1)} MiB`;
+    if (n < 1024 ** 3)
+        return `${(n / (1024 * 1024)).toFixed(1)} MiB`;
+    return `${(n / 1024 ** 3).toFixed(1)} GiB`;
+}
+export function formatRate(bps) {
+    return `${formatSize(Math.round(bps))}/s`;
+}
+export function formatEta(sec) {
+    if (sec < 60)
+        return `${Math.max(1, sec)} s left`;
+    if (sec < 3600)
+        return `${Math.ceil(sec / 60)} min left`;
+    return `${Math.floor(sec / 3600)} h ${Math.ceil((sec % 3600) / 60)} min left`;
+}
+export function progressText(p) {
+    const head = `${formatSize(p.sent)} of ${formatSize(p.total)}`;
+    if (p.state === "retrying")
+        return `${head} - reconnecting...`;
+    if (p.state === "finishing")
+        return `${head} - finishing...`;
+    if (p.bytesPerSec <= 0)
+        return head;
+    return `${head} - ${formatRate(p.bytesPerSec)} - ${p.etaSec > 0 ? formatEta(p.etaSec) : "..."}`;
 }
 export function formatLeft(ms) {
     if (ms <= 0)
@@ -172,9 +193,14 @@ export class FileShare {
             this.dropRow(r);
         this.rows.clear();
     }
+    cancelUploads() {
+        for (const u of this.uploads)
+            u.abort.abort();
+    }
     setRid(rid) {
         this.rid = rid;
         this.gen++;
+        this.cancelUploads();
         this.queue = [];
         this.gone.clear();
         this.dropAll();
@@ -183,6 +209,7 @@ export class FileShare {
     setKey(key) {
         this.key = key;
         this.gen++;
+        this.cancelUploads();
         this.applyEnabled();
         for (const r of this.rows.values()) {
             this.dropRow(r);
@@ -274,7 +301,9 @@ export class FileShare {
                 const body = await readCapped(resp, cap);
                 if (!body)
                     return;
-                const plain = await decryptBytes(key, fileAad(rid, meta.fid), body);
+                const plain = isChunked(meta)
+                    ? await openChunk(key, rid, meta.fid, 0, 1, body)
+                    : await decryptBytes(key, fileAad(rid, meta.fid), body);
                 if (plain.length > MAX_THUMB_BYTES)
                     return;
                 // the row may have left the list or the room changed while this ran
@@ -307,7 +336,7 @@ export class FileShare {
         }
         for (const f of files) {
             if (f.size > MAX_FILE_BYTES) {
-                this.els.say(`${f.name} is over 25 MiB and was not sent`);
+                this.els.say(`${f.name} is over 10 GB and was not sent`);
                 continue;
             }
             this.queue.push(f);
@@ -335,7 +364,7 @@ export class FileShare {
     }
     async upload(file) {
         const name = Array.from(file.name).slice(0, MAX_NAME_CHARS).join("");
-        const up = { name, type: file.type, pct: 0 };
+        const up = { name, type: file.type, pct: 0, abort: new AbortController() };
         this.uploads.push(up);
         this.render();
         try {
@@ -351,44 +380,34 @@ export class FileShare {
         if (up.fill)
             up.fill.style.width = `${up.pct}%`;
         if (up.label)
-            up.label.textContent = `${up.pct}%`;
+            up.label.textContent = up.text ?? `${up.pct}%`;
         up.bar?.setAttribute("aria-valuenow", String(up.pct));
     }
     async send(file, name, up) {
         const key = this.key;
         const rid = this.rid;
-        const my = this.gen;
         if (!key)
             throw new UserError("waiting for the room key");
-        const fid = newFid();
-        const meta = await encryptMeta(key, rid, { fid, name, type: file.type, size: file.size });
-        if (meta.length > MAX_META_CHARS)
-            throw new UserError(`${file.name} has too long a name`);
-        const body = await encryptBytes(key, fileAad(rid, fid), new Uint8Array(await file.arrayBuffer()));
-        if (my !== this.gen)
-            throw new UserError("room changed; upload cancelled");
-        await new Promise((resolve, reject) => {
-            const xhr = new XMLHttpRequest();
-            xhr.open("POST", `/api/rooms/${rid}/files`);
-            xhr.setRequestHeader("X-Meta", meta);
-            xhr.setRequestHeader("Content-Type", "application/octet-stream");
-            xhr.upload.onprogress = (ev) => {
-                if (ev.lengthComputable)
-                    this.setPct(up, ev.loaded / ev.total);
-            };
-            xhr.onerror = () => reject(new UserError(`could not upload ${name}: network error`));
-            xhr.onload = () => {
-                if (xhr.status === 201)
-                    resolve();
-                else if (xhr.status === 413)
-                    reject(new UserError(`${name} is over 25 MiB and was not sent`));
-                else if (xhr.status === 507)
-                    reject(new UserError("this room is full (20 files or 100 MiB); delete a file first"));
-                else
-                    reject(new UserError(`could not upload ${name} (server said ${xhr.status})`));
-            };
-            xhr.send(body);
-        });
+        try {
+            await uploadFile({
+                file,
+                key,
+                rid,
+                name,
+                type: file.type,
+                fetch: (input, init) => fetch(input, init),
+                signal: up.abort.signal,
+                onProgress: (p) => {
+                    up.text = progressText(p);
+                    this.setPct(up, p.total > 0 ? p.sent / p.total : 1);
+                },
+            });
+        }
+        catch (err) {
+            if (err instanceof UploadCancelled)
+                return;
+            throw err;
+        }
     }
     async download(row) {
         const key = this.key;
@@ -490,7 +509,14 @@ export class FileShare {
             up.fill = fill;
             up.label = label;
             this.setPct(up, up.pct / 100);
-            li.append(this.iconBox(fileKind(up.type)), grow, label);
+            const cancel = document.createElement("button");
+            cancel.type = "button";
+            cancel.className = "act";
+            cancel.setAttribute("aria-label", "Cancel upload");
+            cancel.title = "Cancel upload";
+            cancel.textContent = "x";
+            cancel.addEventListener("click", () => up.abort.abort());
+            li.append(this.iconBox(fileKind(up.type)), grow, label, cancel);
             items.push(li);
         }
         for (const [id, r] of this.rows) {
