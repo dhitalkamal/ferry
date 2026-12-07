@@ -1,5 +1,6 @@
 // Pure WebCrypto helpers. Nothing here touches the DOM or the network.
 import { buildGrantPayload, parseGrantPayload } from "./home.js";
+import { CHUNK_SIZE } from "./chunks.js";
 import { sanitizeName } from "./names.js";
 const enc = new TextEncoder();
 const dec = new TextDecoder("utf-8", { fatal: true });
@@ -85,6 +86,9 @@ export async function decryptBytes(key, aad, data) {
     const ct = data.slice(12);
     return new Uint8Array(await subtle.decrypt({ name: "AES-GCM", iv, additionalData: enc.encode(aad) }, key, ct));
 }
+export function isChunked(meta) {
+    return meta.v === 2 && meta.chunk === CHUNK_SIZE;
+}
 export const fileAad = (rid, fid) => `${rid}:file:${fid}`;
 export function newFid() {
     return b64uEncode(globalThis.crypto.getRandomValues(new Uint8Array(16)));
@@ -98,7 +102,12 @@ export async function decryptMeta(key, rid, data) {
     if (typeof m.fid !== "string" || typeof m.name !== "string" || typeof m.type !== "string" || typeof m.size !== "number") {
         throw new Error("bad file metadata");
     }
-    return { fid: m.fid, name: m.name, type: m.type, size: m.size };
+    const out = { fid: m.fid, name: m.name, type: m.type, size: m.size };
+    if (typeof m.v === "number")
+        out.v = m.v;
+    if (typeof m.chunk === "number")
+        out.chunk = m.chunk;
+    return out;
 }
 export async function makeRequest() {
     const pair = await subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
