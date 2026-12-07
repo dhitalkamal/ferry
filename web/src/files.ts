@@ -2,6 +2,8 @@ import { GoneSet, Limiter, UserError, withinCap } from "./races.js";
 import { decryptBytes, decryptMeta, fileAad, isChunked, type FileMeta } from "./crypto.js";
 import { CHUNK_OVERHEAD, MAX_FILE_BYTES, openChunk } from "./chunks.js";
 import { UploadCancelled, uploadFile, type Progress } from "./uploader.js";
+import type { DownloadProgress } from "./downloader.js";
+import { saveDownload } from "./save.js";
 
 const SEAL_OVERHEAD = CHUNK_OVERHEAD;
 const MAX_NAME_CHARS = 200;
@@ -37,6 +39,14 @@ export function progressText(p: Progress): string {
   if (p.bytesPerSec <= 0) return head;
   return `${head} - ${formatRate(p.bytesPerSec)} - ${p.etaSec > 0 ? formatEta(p.etaSec) : "..."}`;
 }
+
+export function downloadText(p: DownloadProgress): string {
+  const head = `${formatSize(p.received)} of ${formatSize(p.total)}`;
+  if (p.bytesPerSec <= 0) return head;
+  return `${head} - ${formatRate(p.bytesPerSec)} - ${p.etaSec > 0 ? formatEta(p.etaSec) : "..."}`;
+}
+
+export const OLD_FORMAT = "old format, cannot open";
 
 export function formatLeft(ms: number): string {
   if (ms <= 0) return "expired";
@@ -97,7 +107,17 @@ function svgIcon(id: string): SVGSVGElement {
   return svg;
 }
 
+interface Download {
+  abort: AbortController;
+  pct: number;
+  text: string;
+  bar?: HTMLElement;
+  fill?: HTMLElement;
+  label?: HTMLElement;
+}
+
 interface Row {
+  dl?: Download;
   entry: FileEntry;
   meta: FileMeta | null | undefined; // undefined: still decrypting
   thumb?: string; // blob: URL of the decrypted image
@@ -218,6 +238,7 @@ export class FileShare {
 
   // frees the blob URL of a row that leaves the list
   private dropRow(row: Row): void {
+    row.dl?.abort.abort();
     if (row.thumb) URL.revokeObjectURL(row.thumb);
     row.thumb = undefined;
     row.thumbing = false;
@@ -439,25 +460,44 @@ export class FileShare {
     }
   }
 
+  private setDl(dl: Download, p: DownloadProgress): void {
+    dl.pct = p.total > 0 ? Math.max(0, Math.min(100, Math.round((p.received / p.total) * 100))) : 100;
+    dl.text = downloadText(p);
+    this.paintDl(dl);
+  }
+
+  private paintDl(dl: Download): void {
+    if (dl.fill) dl.fill.style.width = `${dl.pct}%`;
+    if (dl.label) dl.label.textContent = dl.text;
+    dl.bar?.setAttribute("aria-valuenow", String(dl.pct));
+  }
+
   private async download(row: Row): Promise<void> {
     const key = this.key;
     const rid = this.rid;
-    if (!key || !row.meta) return;
+    const meta = row.meta;
+    if (!key || !meta || row.dl || !isChunked(meta)) return;
+    const dl: Download = { abort: new AbortController(), pct: 0, text: `0 B of ${formatSize(meta.size)}` };
+    row.dl = dl;
+    // saveDownload must start inside the click: the file picker needs the gesture
+    const saving = saveDownload({
+      key,
+      rid,
+      entryId: row.entry.id,
+      meta,
+      signal: dl.abort.signal,
+      onProgress: (p) => this.setDl(dl, p),
+    });
+    this.render();
     try {
-      const resp = await fetch(`/api/rooms/${rid}/files/${row.entry.id}`, { cache: "no-store" });
-      if (resp.status === 404) throw new UserError("the file has expired or was deleted");
-      if (!resp.ok) throw new Error("download failed");
-      const plain = await decryptBytes(key, fileAad(rid, row.meta.fid), new Uint8Array(await resp.arrayBuffer()));
-      const url = URL.createObjectURL(new Blob([plain], { type: "application/octet-stream" }));
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = row.meta.name;
-      document.body.append(a);
-      a.click();
-      a.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+      await saving;
     } catch (err) {
-      this.els.say(err instanceof UserError ? err.message : "could not download or decrypt the file");
+      if (!dl.abort.signal.aborted) {
+        this.els.say(err instanceof UserError ? err.message : "could not download or decrypt the file");
+      }
+    } finally {
+      if (row.dl === dl) row.dl = undefined;
+      this.render();
     }
   }
 
@@ -504,6 +544,19 @@ export class FileShare {
     b.disabled = disabled;
     b.append(svgIcon(icon));
     b.addEventListener("click", fn);
+    return b;
+  }
+
+  private cancelButton(row: Row, dl: Download): HTMLButtonElement {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "act";
+    b.setAttribute("aria-label", "Cancel download");
+    b.title = "Cancel download";
+    b.dataset.id = row.entry.id;
+    b.dataset.act = "Cancel download";
+    b.textContent = "x";
+    b.addEventListener("click", () => dl.abort.abort());
     return b;
   }
 
@@ -570,7 +623,7 @@ export class FileShare {
       const left = formatLeft(Date.parse(row.entry.expires) - now);
       if (row.meta) {
         name.textContent = row.meta.name;
-        sub.textContent = `${formatSize(row.meta.size)} - ${left}`;
+        sub.textContent = isChunked(row.meta) ? `${formatSize(row.meta.size)} - ${left}` : `${OLD_FORMAT} - ${left}`;
       } else if (row.meta === undefined) {
         name.textContent = "...";
         sub.textContent = left;
@@ -579,6 +632,22 @@ export class FileShare {
         sub.textContent = `${formatSize(row.entry.size)} - ${left}`;
       }
       grow.append(name, sub);
+      const dl = row.dl;
+      if (dl) {
+        const bar = document.createElement("div");
+        bar.className = "progress";
+        bar.setAttribute("role", "progressbar");
+        bar.setAttribute("aria-label", `Downloading ${row.meta ? row.meta.name : "file"}`);
+        bar.setAttribute("aria-valuemin", "0");
+        bar.setAttribute("aria-valuemax", "100");
+        const fill = document.createElement("i");
+        bar.append(fill);
+        dl.bar = bar;
+        dl.fill = fill;
+        dl.label = sub;
+        grow.append(bar);
+        this.paintDl(dl);
+      }
       li.append(
         row.thumb && row.meta ? this.thumbButton(row, row.meta.name) : this.iconBox(fileKind(row.meta ? row.meta.type : "")),
         grow,
@@ -592,7 +661,9 @@ export class FileShare {
               }),
             ]
           : []),
-        this.actButton("Download", "i-down", row, () => void this.download(row), !row.meta),
+        dl
+          ? this.cancelButton(row, dl)
+          : this.actButton("Download", "i-down", row, () => void this.download(row), !row.meta || !isChunked(row.meta)),
         this.actButton("Delete", "i-trash", row, () => void this.del(row)),
       );
       items.push(li);

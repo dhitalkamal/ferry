@@ -1,0 +1,189 @@
+// Saving a download to disk, best way first: a file picker (Chrome and Edge
+// on desktop), a service worker stream, then an in-memory Blob for small files.
+import { DownloadCancelled, chunkStream, contentDisposition, safeFileName } from "./downloader.js";
+import { UserError } from "./races.js";
+export const BLOB_LIMIT = 1024 ** 3;
+export const WORKER_START_MS = 10_000;
+const PING_MS = 10_000;
+export const TOO_LARGE = "This file is too large for this browser. Open Ferry on a computer to download it.";
+function picker() {
+    const f = window.showSaveFilePicker;
+    return typeof f === "function" ? f.bind(window) : null;
+}
+const streamOpts = (o, signal) => ({
+    key: o.key,
+    rid: o.rid,
+    entryId: o.entryId,
+    meta: o.meta,
+    fetch: (input, init) => fetch(input, init),
+    signal,
+    onProgress: o.onProgress,
+});
+// The caller must invoke this straight from the click handler: the picker
+// needs the user gesture, so nothing may be awaited before it.
+export function saveDownload(o) {
+    const pick = picker();
+    if (pick)
+        return withCancel(saveWithPicker(o, pick));
+    const sw = "serviceWorker" in navigator ? navigator.serviceWorker.controller : null;
+    if (sw)
+        return withCancel(viaWorkerOrBlob(o, sw));
+    return withCancel(saveAsBlob(o));
+}
+async function withCancel(p) {
+    try {
+        return await p;
+    }
+    catch (err) {
+        if (err instanceof DownloadCancelled)
+            return "cancelled";
+        throw err;
+    }
+}
+async function saveWithPicker(o, pick) {
+    let handle;
+    try {
+        handle = await pick({ suggestedName: safeFileName(o.meta.name) });
+    }
+    catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError")
+            return "cancelled";
+        throw err;
+    }
+    const writable = await handle.createWritable();
+    await chunkStream(streamOpts(o, o.signal)).pipeTo(writable, { signal: o.signal });
+    return "saved";
+}
+async function viaWorkerOrBlob(o, sw) {
+    const r = await saveViaWorker(o, sw);
+    if (r !== "unavailable")
+        return r;
+    return saveAsBlob(o);
+}
+function token() {
+    const b = crypto.getRandomValues(new Uint8Array(24));
+    return btoa(String.fromCharCode(...b)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+async function saveViaWorker(o, sw) {
+    const id = token();
+    const ch = new MessageChannel();
+    const port = ch.port1;
+    const inner = new AbortController();
+    const relay = () => inner.abort();
+    o.signal.addEventListener("abort", relay);
+    const reader = chunkStream(streamOpts(o, inner.signal)).getReader();
+    let iframe = null;
+    let ping;
+    let startedOk;
+    const started = new Promise((r) => (startedOk = r));
+    let settle;
+    let fail;
+    const done = new Promise((res, rej) => {
+        settle = res;
+        fail = rej;
+    });
+    const cleanup = () => {
+        window.clearInterval(ping);
+        o.signal.removeEventListener("abort", relay);
+        port.onmessage = null;
+        port.close();
+        const f = iframe;
+        // keep the frame a moment so the browser finishes taking the response
+        if (f)
+            window.setTimeout(() => f.remove(), 2000);
+    };
+    const post = (msg, transfer = []) => {
+        try {
+            port.postMessage(msg, transfer);
+        }
+        catch {
+            // port already closed
+        }
+    };
+    inner.signal.addEventListener("abort", () => {
+        post({ type: "error", message: "download cancelled" });
+        void reader.cancel().catch(() => undefined);
+        settle("cancelled");
+    });
+    let expired = false;
+    port.onmessage = async (ev) => {
+        const msg = ev.data;
+        if (msg.type === "ready") {
+            iframe = document.createElement("iframe");
+            iframe.hidden = true;
+            iframe.setAttribute("aria-hidden", "true");
+            iframe.src = `/dl/${id}`;
+            document.body.append(iframe);
+        }
+        else if (msg.type === "started") {
+            ping = window.setInterval(() => post({ type: "ping" }), PING_MS);
+            startedOk();
+        }
+        else if (msg.type === "expired") {
+            expired = true;
+            startedOk();
+        }
+        else if (msg.type === "cancel") {
+            inner.abort();
+        }
+        else if (msg.type === "pull") {
+            try {
+                const r = await reader.read();
+                if (r.done) {
+                    post({ type: "end" });
+                    settle("saved");
+                    return;
+                }
+                const v = r.value;
+                const buf = v.byteOffset === 0 && v.byteLength === v.buffer.byteLength ? v.buffer : v.slice().buffer;
+                post({ type: "chunk", data: buf }, [buf]);
+            }
+            catch (err) {
+                post({ type: "error", message: err instanceof Error ? err.message : "download failed" });
+                fail(err);
+            }
+        }
+    };
+    sw.postMessage({ type: "download", id, name: o.meta.name, size: o.meta.size, disposition: contentDisposition(o.meta.name), port: ch.port2 }, [ch.port2]);
+    let timer;
+    const timeout = new Promise((r) => {
+        timer = window.setTimeout(() => r("timeout"), WORKER_START_MS);
+    });
+    const first = await Promise.race([started.then(() => "started"), timeout]);
+    window.clearTimeout(timer);
+    if (first === "timeout" || expired) {
+        // nothing was read yet, so another way can start from scratch
+        post({ type: "error", message: "worker did not start" });
+        o.signal.removeEventListener("abort", relay);
+        void reader.cancel().catch(() => undefined);
+        cleanup();
+        return "unavailable";
+    }
+    try {
+        return await done;
+    }
+    finally {
+        cleanup();
+    }
+}
+async function saveAsBlob(o) {
+    if (o.meta.size > BLOB_LIMIT)
+        throw new UserError(TOO_LARGE);
+    const parts = [];
+    const reader = chunkStream(streamOpts(o, o.signal)).getReader();
+    for (;;) {
+        const r = await reader.read();
+        if (r.done)
+            break;
+        parts.push(r.value);
+    }
+    const url = URL.createObjectURL(new Blob(parts, { type: "application/octet-stream" }));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = safeFileName(o.meta.name);
+    document.body.append(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    return "saved";
+}
