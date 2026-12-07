@@ -1,6 +1,7 @@
 import { b64uDecode, checkCommitment, commitment, confirmCode, decrypt, decryptPresence, encrypt, encryptPresence, exportRoomKey, generateRoomKey, importRoomKey, makeGrant, makeRequest, openGrant, } from "./crypto.js";
 import { FileShare } from "./files.js";
 import { decide } from "./keyplan.js";
+import { ASK_KEY, AutoJoinLimiter, JoinWatch, acceptAuto, decide as decideJoin, readAsk, writeAsk } from "./autojoin.js";
 import { NAME_KEY, buildKeyRequest, defaultName, parseKeyRequest, sanitizeName } from "./names.js";
 import { GateLease, Latest, OfferGate, OfferQueue, decideIncoming, keyCandidates, nextTs, pendingFor } from "./races.js";
 import { appendShared, joinShared, sharedIdFromSearch, withoutShared } from "./share.js";
@@ -66,6 +67,7 @@ const historyEmpty = el("history-empty");
 const historyClear = el("history-clear");
 const historyDone = el("history-done");
 const forgetBtn = el("forget-btn");
+const askJoinBox = el("ask-join");
 const previewSheet = el("preview-sheet");
 // #room=<rid>&k=<key>; the fragment never goes to the server
 function parseHash() {
@@ -127,6 +129,8 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
     let peers = 1;
     let rid = "";
     let linked = false;
+    const joinWatch = new JoinWatch();
+    const autoAccept = () => acceptAuto({ linked, joiningCode, hasHome: home !== null });
     // set while a code join is in flight; the code is single use, so on hello
     // the socket switches to ?room= for reconnects
     let joiningCode = false;
@@ -264,7 +268,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
                     void seekKey();
             }
             else if (m.type === "key-request") {
-                void mainHolder.onRequest(m.from, m.data);
+                void mainHolder.onRequest(m.from, m.data, m.via);
             }
             else if (m.type === "presence") {
                 void onPresence(m.from, m.data);
@@ -326,6 +330,10 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
     function applyKey(key, raw = null) {
         roomKey = key;
         roomKeyRid = key ? rid : "";
+        if (key)
+            joinWatch.keyed();
+        else
+            joinWatch.reset();
         share.setKey(key, raw);
         clip.readOnly = key === null;
         copyBtn.disabled = key === null;
@@ -374,6 +382,8 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
             const name = await decryptPresence(key, rid, data);
             if (my !== epoch || key !== roomKey || !name)
                 return;
+            if (peersKnown && joinWatch.isNew(from, name))
+                ok(`${name} joined your devices`);
             names.set(from, name);
             rawPresence.delete(from);
             paintDevices();
@@ -495,7 +505,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
             void seekKey();
         }, REQUEST_TTL_MS);
         requesting = { req, timer, offerer: "", offerPub: "", queue: new OfferQueue(5), advance: undefined };
-        renderWaiting(waiting, null);
+        renderWaiting(waiting, null, autoAccept());
         socket.send({ type: "key-request", from: "", data: buildKeyRequest(commit, myName) });
     }
     // dest: the room the key belongs to, when a discovery grant named another one
@@ -538,6 +548,8 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
     // holder side of the key exchange. The main and the discovery connection
     // share one gate, so the device has one outstanding offer in total.
     const offerGate = new OfferGate(Date.now);
+    // one limiter for both holders, so the device auto-joins one request per interval
+    const autoLimiter = new AutoJoinLimiter();
     function makeHolder(env, tag) {
         const gate = new GateLease(offerGate, tag);
         let offer = null;
@@ -553,7 +565,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
         };
         // While an offer is outstanding further requests are ignored, so a hostile
         // server cannot collect many offers and look for one whose code matches.
-        async function onRequest(from, data) {
+        async function onRequest(from, data, via) {
             if (!env.key() || !from)
                 return;
             const parsed = parseKeyRequest(data);
@@ -581,7 +593,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
             if (my !== gen || !env.key())
                 return;
             dropBox(from);
-            offer = { from, mine, commit, label };
+            offer = { from, mine, commit, label, net: via === "net" };
             env.send({ type: "key-offer", from: "", to: from, data: mine.pub });
         }
         // check the reveal against the commitment, then ask the user
@@ -615,22 +627,34 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
                 if (boxes.get(from)?.box === box)
                     boxes.delete(from);
             };
-            const box = approveSheet(code, o.label, async () => {
-                done();
+            const grant = async (auto) => {
                 try {
                     const g = await makeGrant(key, forRid, pubR, o.mine, homeRid);
                     if (!env.send({ type: "key-grant", from: "", to: from, data: g.data })) {
                         gate.deny();
-                        say("Could not approve - connection lost");
+                        say(auto ? "Could not add the device - connection lost" : "Could not approve - connection lost");
                         return;
                     }
                     gate.approve();
-                    ok("Device approved");
+                    ok(auto ? `${o.label || "A device"} joined your devices` : "Device approved");
                 }
                 catch {
                     gate.deny();
-                    say("could not approve that device");
+                    say(auto ? "could not add that device" : "could not approve that device");
                 }
+            };
+            // the server says the requester joined by address and Ask is off: the
+            // exchange above already ran, only the click is skipped
+            // read now, not at load: another tab may have changed it
+            if (decideJoin(o.net, readAsk(localStorage), autoLimiter) === "auto") {
+                // this device announces the join itself; its presence must not repeat it
+                joinWatch.isNew(from, o.label);
+                await grant(true);
+                return;
+            }
+            const box = approveSheet(code, o.label, async () => {
+                done();
+                await grant(false);
             }, () => {
                 done();
                 gate.deny();
@@ -654,7 +678,11 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
         }
         return { onRequest, onReveal, reset };
     }
-    const mainHolder = makeHolder({ send: (m) => socket.send(m), key: () => roomKey, rid: () => rid }, "main");
+    const mainHolder = makeHolder({
+        send: (m) => socket.send(m),
+        key: () => roomKey,
+        rid: () => rid,
+    }, "main");
     // Discovery: while this device sits in its home room it also listens in the
     // network room, only to hand the home key to new devices. It never sends or
     // shows text, files or names there.
@@ -680,7 +708,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
                 }
             }
             else if (m.type === "key-request") {
-                void discHolder.onRequest(m.from, m.data);
+                void discHolder.onRequest(m.from, m.data, m.via);
             }
             else if (m.type === "key-reveal") {
                 void discHolder.onReveal(m.from, m.data);
@@ -740,7 +768,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
     async function tryNextOffer(cur) {
         const o = cur.queue.next();
         if (!o) {
-            renderWaiting(waiting, null);
+            renderWaiting(waiting, null, autoAccept());
             return;
         }
         cur.offerer = o.from;
@@ -758,7 +786,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
         if (my !== epoch || roomKey || requesting !== cur || confirming)
             return;
         cur.offerPub = o.pub;
-        renderWaiting(waiting, code);
+        renderWaiting(waiting, code, autoAccept());
         socket.send({ type: "key-reveal", from: "", to: o.from, data: cur.req.pub });
         window.clearTimeout(cur.advance);
         cur.advance = window.setTimeout(() => {
@@ -824,6 +852,15 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
                         retry();
                 }
             };
+            if (autoAccept()) {
+                // asked from the network room: the holder side decides whether a
+                // person approves, so there is no code to compare here
+                shown = true;
+                await join();
+                if (!roomKey && active())
+                    confirming = false;
+                return;
+            }
             renderConfirm(waiting, opened.code, () => void join(), retry, verdict === "move");
             shown = true;
         }
@@ -941,6 +978,15 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
         devForm.hidden = true;
         devEdit.hidden = false;
         devSelf.hidden = false;
+    }
+    if (askJoinBox) {
+        // off by default: devices on the same network join without a prompt
+        askJoinBox.checked = readAsk(localStorage);
+        askJoinBox.addEventListener("change", () => writeAsk(localStorage, askJoinBox.checked));
+        window.addEventListener("storage", (ev) => {
+            if (ev.key === ASK_KEY || ev.key === null)
+                askJoinBox.checked = readAsk(localStorage);
+        });
     }
     forgetBtn.addEventListener("click", () => {
         if (!window.confirm("Forget this device? Its saved room, keys and clip history are deleted from this browser."))

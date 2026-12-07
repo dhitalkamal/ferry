@@ -3,6 +3,7 @@ export interface Message {
   from: string;
   data: string;
   to?: string;
+  via?: string; // set by the server on a key-request: "net" when the sender joined by address
 }
 
 export interface SocketEvents {

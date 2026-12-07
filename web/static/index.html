@@ -134,6 +134,13 @@
       </div>
       <ul id="devices-list" class="dev-list"></ul>
       <p id="devices-count" class="timer" aria-live="polite"></p>
+      <label class="switch-row">
+        <span class="switch-text">
+          <span>Ask before new devices join</span>
+          <span id="ask-join-hint" class="switch-hint">Off: devices on your Wi-Fi join by themselves. On: you approve each one.</span>
+        </span>
+        <input id="ask-join" type="checkbox" role="switch" aria-describedby="ask-join-hint">
+      </label>
       <div class="btns">
         <button id="forget-btn" class="btn danger" type="button" hidden>Forget this device</button>
         <button id="devices-done" class="btn primary" type="button">Done</button>

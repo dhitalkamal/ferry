@@ -20,7 +20,7 @@ make build
 ./bin/ferry -addr :8080
 ```
 
-Open `http://<your-computer-ip>:8080` on two devices on the same network. The first device creates the key. The second asks to join, and you approve it on the first.
+Open `http://<your-computer-ip>:8080` on two devices on the same network. The first device creates the key. The second gets it from the first by itself, with no click; see [Who can see your clipboard](#who-can-see-your-clipboard) for what that trusts and how to approve each device instead.
 
 The page uses WebCrypto, which browsers only allow on `localhost` or HTTPS. For other devices, put the binary behind an HTTPS reverse proxy and start it with `-trust-proxy`.
 
@@ -96,8 +96,9 @@ Everything is in the browser's `localStorage`. Nothing here goes to the server.
 | `ferry:key:<rid>` | The key of each room this browser joined | Decrypts that room. |
 | `ferry:history` | The last 10 distinct texts, with times (under 200 KB) | The History button on the clipboard bar. |
 | `ferry:name` | This device's name | Shown to your other devices. |
+| `ferry:ask-join` | `1` when "Ask before new devices join" is on | This device shows Approve for every new device. "Forget this device" keeps it. |
 
-While a device is in its home room it keeps a second, quiet connection to the network room so a new device on the same network can ask to join without a code. It sends and shows nothing there except the Approve prompt. It closes after the tab has been hidden for 5 minutes.
+While a device is in its home room it keeps a second, quiet connection to the network room so a new device on the same network can join without a code. It sends and shows nothing there except the key exchange, the "<name> joined your devices" notice, and, with "Ask before new devices join" on, the Approve prompt. It closes after the tab has been hidden for 5 minutes.
 
 To forget: open the Devices sheet (tap the device count) and press "Forget this device". That deletes the home, all room keys and the history, then reloads into the network room. Clearing site data does the same. Joining another room by code or QR link asks first, because it replaces the home.
 
@@ -106,6 +107,21 @@ Other buttons on the clipboard bar: Paste reads your system clipboard (the brows
 ## Device names
 
 Each device has a name, stored in the browser as `ferry:name`. It starts as a guess from the browser ("iPhone", "iPad", "Android phone", "Android tablet", "Mac", "Windows PC", "Linux PC", or "This device"). Click the device count in the header to open the Devices sheet. There you can edit the name (1 to 32 characters) and see the other devices by name.
+
+## Who can see your clipboard
+
+Everything is encrypted in the browser, but who may get the key depends on how a device joins:
+
+- Same network (default): a new device that opens the page on your Wi-Fi gets the key from a device that has it, with no click on either side. The device that has the key says "<name> joined your devices". This trusts everyone the server groups with you: everyone on your public IP address (with IPv6, your /64), which behind carrier-grade NAT, a hotel, an office or a cafe can include strangers, and the server itself, which decides who counts as "same network".
+- At most one device joins this way every 10 seconds per device; more requests in that time get the Approve prompt.
+- To approve each device yourself, open the Devices sheet (tap the device count) and turn on "Ask before new devices join". It is stored per device, so turn it on for every device that has the key. Then a new device shows a 4-digit code, and you press Approve on a device that shows the same code.
+- Code and QR link: always ask. A device that joins with a pairing code or a room link without its key gets the Approve prompt on the other side and a "Same code on the other screen?" check on its own side. A QR link that carries the key needs no exchange at all.
+- A device that only knows the room id (for example from an old link) is not on the same network to the server, so it always gets the Approve prompt.
+
+- A brand-new device trusts the first device on the network that answers. Someone on your address who runs Ferry could answer first and give your new device their own room, and the new device would then send its clipboard there. "Ask" on your other devices does not prevent this; only a code or QR pairing does, because it checks the code on both screens.
+- A remembered device keeps a quiet connection to the network room of wherever it is now, and hands its key to new devices there. A laptop or phone you carry to a cafe does this in the cafe too, unless "Ask" is on for it.
+
+On a network you do not trust, pair new devices by code or QR link, and turn on "Ask" on the devices you carry around.
 
 ## Security model
 
@@ -123,23 +139,25 @@ What the server cannot see:
 - File contents
 - File names and types (they are encrypted too)
 - Device names inside a room (sent as encrypted "presence" messages, except the approval label above)
-- Any key
+- Any key, while "Ask" is on and for code and QR joins (with "Ask" off, see [Who can see your clipboard](#who-can-see-your-clipboard))
 
 How keys travel:
 
 - The first device in a room makes a 256-bit AES-GCM key in the browser.
 - A new device asks for it with commit-then-reveal. It sends only a hash (a commitment) of a one-time public key. A device that has the key answers with its own fresh one-time public key, but only one request at a time: while an offer is outstanding it ignores other requests. The offer expires after 30 seconds without a reveal, and after a Deny or an expiry the device waits 3 seconds. The new device reveals its key to the first answer only. It queues up to 5 more answers from other devices, and if no grant comes within 20 seconds it tries the next one with a new code.
 - The approving device checks the revealed key against the hash and drops it if it does not match. Both screens then show a 4-digit confirm code made from both keys. The approver can press "Approve" and the key travels as a locked box that only the new device can open. The new device accepts it only from the device it revealed to.
-- Why the order matters: a server in the middle must fix the key it shows the approver before it sees the approver's key, and must answer before it learns the new device's key. It cannot try many key pairs until the codes match. Each attempt succeeds about 1 time in 10,000. Because a holder runs one exchange at a time, this bound holds per join attempt: the server cannot collect many offers first and pick one whose code matches. Compare the codes before you press "Yes, join".
+- Same-network join skips the two clicks, not the exchange. The server marks a key request with `via: "net"` only when the requester connected by its address, not by a room id or a pairing code, and it replaces any `via` a client sends. With "Ask" off, the key holder grants such a request without the prompt (one per 10 seconds), and the new device, having asked from the network room, accepts the grant without the code check. The confirm code then protects nothing: the server, or anyone on your address, can get the key. This is the trade-off for joining with no clicks; "Ask" turns it off.
+- Why the order matters: a server in the middle must fix the key it shows the approver before it sees the approver's key, and must answer before it learns the new device's key. It cannot try many key pairs until the codes match. Each attempt succeeds about 1 time in 10,000. Because a holder runs one exchange at a time, this bound holds per join attempt: the server cannot collect many offers first and pick one whose code matches. For a code or link join, or with "Ask" on, compare the codes before you press "Yes, join" or "Approve".
 - A device that joined a room by code or link, and has no key, never makes a new key. It waits for a device that has one, so a room cannot split into two keys.
 - Each file has a random id inside its encrypted metadata, and the file body is bound to it, so one file's metadata cannot be paired with another file's body. Each text carries a timestamp, and a device ignores a text older than the newest one it took, so an old message cannot be replayed over a newer one during a session.
 - A QR link puts the key after the `#`. Browsers never send that part to the server.
 
 Known limits:
 
-- Rooms are grouped by public IP (IPv6 by /64). Behind CGNAT or a shared office network, strangers land in one network room. They can see the room id and fetch ciphertext, but they need your approval to get the key.
+- Rooms are grouped by public IP (IPv6 by /64). Behind CGNAT or a shared office network, strangers land in one network room. They can see the room id and fetch ciphertext, and with "Ask" off they get the key by themselves (see [Who can see your clipboard](#who-can-see-your-clipboard)).
 - Anyone who has a room link (QR or copied URL) has the key. Share it like a password.
+- With "Ask" off, a remembered device gives its key to new devices on any network it visits, and a new device joining with no click can be handed a stranger's room instead of yours (see [Who can see your clipboard](#who-can-see-your-clipboard)).
 - A stranger in the same network room can slow down a join: it can answer first and never grant, so the new device waits up to 20 seconds per such offer, and a fake request can keep a holder busy for 30 seconds. Pairing by QR link avoids the exchange entirely.
-- The 4-digit confirm code is short. A malicious server gets one guess per join attempt, about 1 in 10,000, and you may see a failed join. A server can also replay an old text after you reload the page, because the newest-timestamp check lives in memory.
+- The 4-digit confirm code is short, and it only counts when "Ask" is on or for a code or link join. A malicious server gets one guess per such join attempt, about 1 in 10,000, and you may see a failed join. A server can also replay an old text after you reload the page, because the newest-timestamp check lives in memory.
 - State is in memory. A restart forgets rooms, codes and the file list, and clears uploaded files. Browsers keep their keys and their home room in `localStorage`. Anyone who can read that storage (a shared computer, a browser extension) has the key, so use "Forget this device" on a computer that is not yours.
 - Files expire after 24 hours. Limits: 10 GB per file, 20 files and 20 GB per room, 50 GB per server (flags `-max-file` and `-max-storage`). Text is capped at 64 KiB.

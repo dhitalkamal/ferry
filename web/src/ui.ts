@@ -190,12 +190,17 @@ export function approveSheet(code: string, label: string, onApprove: () => void,
 const WAIT_HINT = "On a device that is already in, check that it shows this code and tap Approve.";
 
 // Requester side, before and while a holder shows its code.
-export function renderWaiting(root: HTMLElement, code: string | null): void {
-  const { sheet, h } = makeSheet("Waiting for approval");
+export function renderWaiting(root: HTMLElement, code: string | null, auto = false): void {
+  const { sheet, h } = makeSheet(auto ? "Joining your devices" : "Waiting for approval");
   const spin = make("div", "spinner");
   spin.setAttribute("aria-hidden", "true");
   sheet.append(spin, h);
-  if (code) {
+  if (auto) {
+    // a device that asks before letting others in still shows its prompt, so
+    // keep the code visible for that case
+    sheet.append(make("p", undefined, "Getting the key from a device on this network."));
+    if (code) sheet.append(make("p", "hint", "If a device asks to approve, check it shows this code:"), ...digits(code));
+  } else if (code) {
     sheet.append(make("p", undefined, WAIT_HINT), ...digits(code), make("div", "hint", "Or scan the QR code from that device to join instantly."));
   } else {
     sheet.append(make("p", undefined, "Approve this device on one that is already in."));
