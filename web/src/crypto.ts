@@ -1,6 +1,7 @@
 // Pure WebCrypto helpers. Nothing here touches the DOM or the network.
 
 import { buildGrantPayload, parseGrantPayload } from "./home.js";
+import { CHUNK_SIZE } from "./chunks.js";
 import { sanitizeName } from "./names.js";
 
 const enc = new TextEncoder();
@@ -118,6 +119,12 @@ export interface FileMeta {
   name: string;
   type: string;
   size: number;
+  v?: number; // 2 = chunked format
+  chunk?: number; // plaintext chunk size
+}
+
+export function isChunked(meta: FileMeta): boolean {
+  return meta.v === 2 && meta.chunk === CHUNK_SIZE;
 }
 
 export const fileAad = (rid: string, fid: string): string => `${rid}:file:${fid}`;
@@ -136,7 +143,10 @@ export async function decryptMeta(key: CryptoKey, rid: string, data: string): Pr
   if (typeof m.fid !== "string" || typeof m.name !== "string" || typeof m.type !== "string" || typeof m.size !== "number") {
     throw new Error("bad file metadata");
   }
-  return { fid: m.fid, name: m.name, type: m.type, size: m.size };
+  const out: FileMeta = { fid: m.fid, name: m.name, type: m.type, size: m.size };
+  if (typeof m.v === "number") out.v = m.v;
+  if (typeof m.chunk === "number") out.chunk = m.chunk;
+  return out;
 }
 
 export interface Request {

@@ -188,3 +188,18 @@ func TestShareTargetPostIsNotFound(t *testing.T) {
 		t.Errorf("status = %d, want 404", resp.StatusCode)
 	}
 }
+
+func TestDownloadPathIsNotServed(t *testing.T) {
+	srv := httptest.NewServer(Secure(Handler()))
+	defer srv.Close()
+	for _, path := range []string{"/dl/", "/dl/abc", "/dl/abc/def"} {
+		resp, err := http.Get(srv.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 404 {
+			t.Errorf("GET %s status = %d, want 404", path, resp.StatusCode)
+		}
+	}
+}

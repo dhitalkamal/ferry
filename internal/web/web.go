@@ -50,6 +50,9 @@ func Handler() http.Handler {
 	// the service worker answers this POST; if it is not active the share
 	// must not reach the server, so refuse it without reading the body
 	mux.HandleFunc("POST /share-target", http.NotFound)
+	// the service worker answers /dl/ for streamed downloads; a request that
+	// reaches the server means no worker is active, so there is nothing here
+	mux.HandleFunc("GET /dl/", http.NotFound)
 	mux.Handle("GET /", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// nothing may be served stale after an upgrade: the page and its
 		// scripts must match, and embedded files have no modtime to revalidate

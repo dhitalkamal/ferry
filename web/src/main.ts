@@ -176,6 +176,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
 
   // key state
   let roomKey: CryptoKey | null = null;
+  let roomKeyRid = ""; // the room roomKey belongs to
   let peersKnown = false; // first peers message after the current hello
   let keyReady = false; // false while the stored key for this rid is loading
   // offerer/offerPub name the offer being tried; others wait in the queue
@@ -357,9 +358,10 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
   });
 
 
-  function applyKey(key: CryptoKey | null): void {
+  function applyKey(key: CryptoKey | null, raw: string | null = null): void {
     roomKey = key;
-    share.setKey(key);
+    roomKeyRid = key ? rid : "";
+    share.setKey(key, raw);
     clip!.readOnly = key === null;
     copyBtn!.disabled = key === null;
     clearBtn!.disabled = key === null;
@@ -446,7 +448,9 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
     keyReady = false;
     lastTs = 0;
     clearRequest();
-    applyKey(null);
+    // a reconnect to the same room keeps its key in place while it reloads, so
+    // running transfers do not see a gap
+    if (!(roomKey && roomKeyRid === forRid)) applyKey(null);
     const fromLink = hashInfo && hashInfo.rid === forRid && hashInfo.k ? hashInfo.k : null;
     let key: CryptoKey | null = null;
     let raw: string | null = null;
@@ -471,11 +475,12 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
     if (key) {
       storeKey(forRid, raw);
       if (fromLink !== null && raw !== null) setHome({ rid: forRid, key: raw });
-      applyKey(key);
+      applyKey(key, raw);
       await showIncoming();
       void flushPending();
       void applyShared();
     } else {
+      applyKey(null);
       await seekKey();
     }
   }
@@ -525,7 +530,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
       return;
     }
     clearRequest();
-    applyKey(key);
+    applyKey(key, raw);
     await showIncoming();
     void flushPending();
     void applyShared();

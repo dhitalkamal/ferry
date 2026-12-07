@@ -54,21 +54,53 @@ func parseSize(s string) (int64, error) {
 	return n * mult, nil
 }
 
-func run(args []string, out io.Writer) error {
+// options are the parsed command line flags.
+type options struct {
+	addr       string
+	trustProxy bool
+	dataDir    string
+	storageCap int64
+	fileCap    int64
+}
+
+func parseFlags(args []string, out io.Writer) (options, error) {
+	var o options
 	fs := flag.NewFlagSet("ferry", flag.ContinueOnError)
 	fs.SetOutput(out)
-	addr := fs.String("addr", ":8080", "listen address")
+	fs.StringVar(&o.addr, "addr", ":8080", "listen address")
 	// trust the last X-Forwarded-For entry when behind our own reverse proxy
-	trustProxy := fs.Bool("trust-proxy", false, "trust X-Forwarded-For")
-	dataDir := fs.String("data-dir", "", "folder for uploaded ciphertext (default: new temp folder)")
-	maxStorage := fs.String("max-storage", "2G", "cap on all stored uploads, e.g. 512M or 2G")
+	fs.BoolVar(&o.trustProxy, "trust-proxy", false, "trust X-Forwarded-For")
+	fs.StringVar(&o.dataDir, "data-dir", "", "folder for uploaded ciphertext (default: new temp folder)")
+	maxStorage := fs.String("max-storage", "50G", "cap on all stored uploads, e.g. 512M or 50G")
+	maxFile := fs.String("max-file", "10G", "largest single file (plaintext), e.g. 512M or 10G")
 	if err := fs.Parse(args); err != nil {
-		return fmt.Errorf("parse flags: %w", err)
+		return o, fmt.Errorf("parse flags: %w", err)
 	}
-	storageCap, err := parseSize(*maxStorage)
+	var err error
+	if o.storageCap, err = parseSize(*maxStorage); err != nil {
+		return o, fmt.Errorf("-max-storage: %w", err)
+	}
+	if o.fileCap, err = parseSize(*maxFile); err != nil {
+		return o, fmt.Errorf("-max-file: %w", err)
+	}
+	return o, nil
+}
+
+// apply sets the size limits. The file allowance covers the 28 bytes sealed
+// onto each 8 MiB chunk.
+func (o options) apply(store *files.Store) {
+	store.MaxStorage = o.storageCap
+	store.MaxFile = o.fileCap + fileAllowance
+}
+
+const fileAllowance = 1 << 20
+
+func run(args []string, out io.Writer) error {
+	opts, err := parseFlags(args, out)
 	if err != nil {
-		return fmt.Errorf("-max-storage: %w", err)
+		return err
 	}
+	addr, trustProxy, dataDir := &opts.addr, &opts.trustProxy, &opts.dataDir
 
 	// the temp dir goes last: sweepers and handlers must be done with it
 	if *dataDir == "" {
@@ -83,7 +115,7 @@ func run(args []string, out io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("open file store: %w", err)
 	}
-	store.MaxStorage = storageCap
+	opts.apply(store)
 
 	h := hub.New()
 	h.Files = store

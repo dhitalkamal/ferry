@@ -1,17 +1,50 @@
 import { GoneSet, Limiter, UserError, withinCap } from "./races.js";
-import { decryptBytes, decryptMeta, encryptBytes, encryptMeta, fileAad, newFid } from "./crypto.js";
-// the server limit is 25 MiB of ciphertext, and encryption adds iv + tag
-const SEAL_OVERHEAD = 12 + 16;
-export const MAX_FILE_BYTES = 25 * 1024 * 1024 - SEAL_OVERHEAD;
+import { decryptBytes, decryptMeta, fileAad, isChunked } from "./crypto.js";
+import { CHUNK_OVERHEAD, MAX_FILE_BYTES, openChunk } from "./chunks.js";
+import { UploadCancelled, uploadFile } from "./uploader.js";
+import { saveDownload } from "./save.js";
+import { pollFor, sameRid, sameRoomState } from "./resume.js";
+import { MAX_THUMB_BYTES, thumbEligible } from "./thumb.js";
+const SEAL_OVERHEAD = CHUNK_OVERHEAD;
 const MAX_NAME_CHARS = 200;
-const MAX_META_CHARS = 2048;
 export function formatSize(n) {
     if (n < 1024)
         return `${n} B`;
     if (n < 1024 * 1024)
         return `${(n / 1024).toFixed(1)} KiB`;
-    return `${(n / (1024 * 1024)).toFixed(1)} MiB`;
+    if (n < 1024 ** 3)
+        return `${(n / (1024 * 1024)).toFixed(1)} MiB`;
+    return `${(n / 1024 ** 3).toFixed(1)} GiB`;
 }
+export function formatRate(bps) {
+    return `${formatSize(Math.round(bps))}/s`;
+}
+export function formatEta(sec) {
+    if (sec < 60)
+        return `${Math.max(1, sec)} s left`;
+    if (sec < 3600)
+        return `${Math.ceil(sec / 60)} min left`;
+    return `${Math.floor(sec / 3600)} h ${Math.ceil((sec % 3600) / 60)} min left`;
+}
+export function progressText(p) {
+    const head = `${formatSize(p.sent)} of ${formatSize(p.total)}`;
+    if (p.state === "offline")
+        return `${head} - waiting for network...`;
+    if (p.state === "retrying")
+        return `${head} - reconnecting...`;
+    if (p.state === "finishing")
+        return `${head} - finishing...`;
+    if (p.bytesPerSec <= 0)
+        return head;
+    return `${head} - ${formatRate(p.bytesPerSec)} - ${p.etaSec > 0 ? formatEta(p.etaSec) : "..."}`;
+}
+export function downloadText(p) {
+    const head = `${formatSize(p.received)} of ${formatSize(p.total)}`;
+    if (p.bytesPerSec <= 0)
+        return head;
+    return `${head} - ${formatRate(p.bytesPerSec)} - ${p.etaSec > 0 ? formatEta(p.etaSec) : "..."}`;
+}
+export const OLD_FORMAT = "old format, cannot open";
 export function formatLeft(ms) {
     if (ms <= 0)
         return "expired";
@@ -29,7 +62,6 @@ export function fileKind(type) {
         return "pdf";
     return "doc";
 }
-export const MAX_THUMB_BYTES = 10 * 1024 * 1024;
 function hasFiles(ev) {
     return Array.from(ev.dataTransfer?.types ?? []).includes("Files") || (ev.dataTransfer?.files.length ?? 0) > 0;
 }
@@ -78,6 +110,7 @@ export class FileShare {
     els;
     rid = "";
     key = null;
+    keyRaw = null;
     rows = new Map();
     gen = 0; // bumped when rid or key change, so late decrypts are dropped
     queue = [];
@@ -160,6 +193,7 @@ export class FileShare {
     }
     // frees the blob URL of a row that leaves the list
     dropRow(row) {
+        row.dl?.abort.abort();
         if (row.thumb)
             URL.revokeObjectURL(row.thumb);
         row.thumb = undefined;
@@ -172,17 +206,32 @@ export class FileShare {
             this.dropRow(r);
         this.rows.clear();
     }
+    cancelUploads() {
+        for (const u of this.uploads)
+            u.abort.abort();
+    }
     setRid(rid) {
+        // every reconnect says hello again with the same room
+        if (sameRid(this.rid, rid))
+            return;
         this.rid = rid;
         this.gen++;
+        this.cancelUploads();
         this.queue = [];
         this.gone.clear();
         this.dropAll();
         this.render();
     }
-    setKey(key) {
+    setKey(key, raw = null) {
+        if (sameRoomState(this.rid, this.keyRaw, this.rid, raw)) {
+            // the same key again: nothing running may stop
+            this.key = key;
+            return;
+        }
         this.key = key;
+        this.keyRaw = raw;
         this.gen++;
+        this.cancelUploads();
         this.applyEnabled();
         for (const r of this.rows.values()) {
             this.dropRow(r);
@@ -246,7 +295,7 @@ export class FileShare {
         if (gen !== this.gen || this.rows.get(row.entry.id) !== row)
             return;
         row.meta = meta;
-        if (meta && fileKind(meta.type) === "img" && meta.size <= MAX_THUMB_BYTES && row.entry.size <= MAX_THUMB_BYTES + SEAL_OVERHEAD) {
+        if (meta && thumbEligible(meta.type, meta.size, row.entry.size)) {
             if (saveData())
                 row.manual = true;
             else
@@ -274,7 +323,9 @@ export class FileShare {
                 const body = await readCapped(resp, cap);
                 if (!body)
                     return;
-                const plain = await decryptBytes(key, fileAad(rid, meta.fid), body);
+                const plain = isChunked(meta)
+                    ? await openChunk(key, rid, meta.fid, 0, 1, body)
+                    : await decryptBytes(key, fileAad(rid, meta.fid), body);
                 if (plain.length > MAX_THUMB_BYTES)
                     return;
                 // the row may have left the list or the room changed while this ran
@@ -307,7 +358,7 @@ export class FileShare {
         }
         for (const f of files) {
             if (f.size > MAX_FILE_BYTES) {
-                this.els.say(`${f.name} is over 25 MiB and was not sent`);
+                this.els.say(`${f.name} is over 10 GB and was not sent`);
                 continue;
             }
             this.queue.push(f);
@@ -335,7 +386,7 @@ export class FileShare {
     }
     async upload(file) {
         const name = Array.from(file.name).slice(0, MAX_NAME_CHARS).join("");
-        const up = { name, type: file.type, pct: 0 };
+        const up = { name, type: file.type, pct: 0, abort: new AbortController() };
         this.uploads.push(up);
         this.render();
         try {
@@ -346,73 +397,93 @@ export class FileShare {
             this.render();
         }
     }
+    // a file of this room by its fid, waiting a moment for its "file" event
+    findFile(fid) {
+        return pollFor(() => {
+            for (const r of this.rows.values()) {
+                if (r.meta && r.meta.fid === fid)
+                    return { id: r.entry.id, expires: r.entry.expires };
+            }
+            return null;
+        }, 3000, 200);
+    }
     setPct(up, frac) {
         up.pct = Math.max(0, Math.min(100, Math.round(frac * 100)));
         if (up.fill)
             up.fill.style.width = `${up.pct}%`;
         if (up.label)
-            up.label.textContent = `${up.pct}%`;
+            up.label.textContent = up.text ?? `${up.pct}%`;
         up.bar?.setAttribute("aria-valuenow", String(up.pct));
     }
     async send(file, name, up) {
         const key = this.key;
         const rid = this.rid;
-        const my = this.gen;
         if (!key)
             throw new UserError("waiting for the room key");
-        const fid = newFid();
-        const meta = await encryptMeta(key, rid, { fid, name, type: file.type, size: file.size });
-        if (meta.length > MAX_META_CHARS)
-            throw new UserError(`${file.name} has too long a name`);
-        const body = await encryptBytes(key, fileAad(rid, fid), new Uint8Array(await file.arrayBuffer()));
-        if (my !== this.gen)
-            throw new UserError("room changed; upload cancelled");
-        await new Promise((resolve, reject) => {
-            const xhr = new XMLHttpRequest();
-            xhr.open("POST", `/api/rooms/${rid}/files`);
-            xhr.setRequestHeader("X-Meta", meta);
-            xhr.setRequestHeader("Content-Type", "application/octet-stream");
-            xhr.upload.onprogress = (ev) => {
-                if (ev.lengthComputable)
-                    this.setPct(up, ev.loaded / ev.total);
-            };
-            xhr.onerror = () => reject(new UserError(`could not upload ${name}: network error`));
-            xhr.onload = () => {
-                if (xhr.status === 201)
-                    resolve();
-                else if (xhr.status === 413)
-                    reject(new UserError(`${name} is over 25 MiB and was not sent`));
-                else if (xhr.status === 507)
-                    reject(new UserError("this room is full (20 files or 100 MiB); delete a file first"));
-                else
-                    reject(new UserError(`could not upload ${name} (server said ${xhr.status})`));
-            };
-            xhr.send(body);
-        });
+        try {
+            await uploadFile({
+                file,
+                key,
+                rid,
+                name,
+                type: file.type,
+                fetch: (input, init) => fetch(input, init),
+                signal: up.abort.signal,
+                findFile: (fid) => this.findFile(fid),
+                onProgress: (p) => {
+                    up.text = progressText(p);
+                    this.setPct(up, p.total > 0 ? p.sent / p.total : 1);
+                },
+            });
+        }
+        catch (err) {
+            if (err instanceof UploadCancelled)
+                return;
+            throw err;
+        }
+    }
+    setDl(dl, p) {
+        dl.pct = p.total > 0 ? Math.max(0, Math.min(100, Math.round((p.received / p.total) * 100))) : 100;
+        dl.text = downloadText(p);
+        this.paintDl(dl);
+    }
+    paintDl(dl) {
+        if (dl.fill)
+            dl.fill.style.width = `${dl.pct}%`;
+        if (dl.label)
+            dl.label.textContent = dl.text;
+        dl.bar?.setAttribute("aria-valuenow", String(dl.pct));
     }
     async download(row) {
         const key = this.key;
         const rid = this.rid;
-        if (!key || !row.meta)
+        const meta = row.meta;
+        if (!key || !meta || row.dl || !isChunked(meta))
             return;
+        const dl = { abort: new AbortController(), pct: 0, text: `0 B of ${formatSize(meta.size)}` };
+        row.dl = dl;
+        // saveDownload must start inside the click: the file picker needs the gesture
+        const saving = saveDownload({
+            key,
+            rid,
+            entryId: row.entry.id,
+            meta,
+            signal: dl.abort.signal,
+            onProgress: (p) => this.setDl(dl, p),
+        });
+        this.render();
         try {
-            const resp = await fetch(`/api/rooms/${rid}/files/${row.entry.id}`, { cache: "no-store" });
-            if (resp.status === 404)
-                throw new UserError("the file has expired or was deleted");
-            if (!resp.ok)
-                throw new Error("download failed");
-            const plain = await decryptBytes(key, fileAad(rid, row.meta.fid), new Uint8Array(await resp.arrayBuffer()));
-            const url = URL.createObjectURL(new Blob([plain], { type: "application/octet-stream" }));
-            const a = document.createElement("a");
-            a.href = url;
-            a.download = row.meta.name;
-            document.body.append(a);
-            a.click();
-            a.remove();
-            window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+            await saving;
         }
         catch (err) {
-            this.els.say(err instanceof UserError ? err.message : "could not download or decrypt the file");
+            if (!dl.abort.signal.aborted) {
+                this.els.say(err instanceof UserError ? err.message : "could not download or decrypt the file");
+            }
+        }
+        finally {
+            if (row.dl === dl)
+                row.dl = undefined;
+            this.render();
         }
     }
     async del(row) {
@@ -459,6 +530,18 @@ export class FileShare {
         b.addEventListener("click", fn);
         return b;
     }
+    cancelButton(row, dl) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "act";
+        b.setAttribute("aria-label", "Cancel download");
+        b.title = "Cancel download";
+        b.dataset.id = row.entry.id;
+        b.dataset.act = "Cancel download";
+        b.textContent = "x";
+        b.addEventListener("click", () => dl.abort.abort());
+        return b;
+    }
     render() {
         const now = Date.now();
         const list = this.els.list;
@@ -490,7 +573,14 @@ export class FileShare {
             up.fill = fill;
             up.label = label;
             this.setPct(up, up.pct / 100);
-            li.append(this.iconBox(fileKind(up.type)), grow, label);
+            const cancel = document.createElement("button");
+            cancel.type = "button";
+            cancel.className = "act";
+            cancel.setAttribute("aria-label", "Cancel upload");
+            cancel.title = "Cancel upload";
+            cancel.textContent = "x";
+            cancel.addEventListener("click", () => up.abort.abort());
+            li.append(this.iconBox(fileKind(up.type)), grow, label, cancel);
             items.push(li);
         }
         for (const [id, r] of this.rows) {
@@ -513,7 +603,7 @@ export class FileShare {
             const left = formatLeft(Date.parse(row.entry.expires) - now);
             if (row.meta) {
                 name.textContent = row.meta.name;
-                sub.textContent = `${formatSize(row.meta.size)} - ${left}`;
+                sub.textContent = isChunked(row.meta) ? `${formatSize(row.meta.size)} - ${left}` : `${OLD_FORMAT} - ${left}`;
             }
             else if (row.meta === undefined) {
                 name.textContent = "...";
@@ -524,6 +614,22 @@ export class FileShare {
                 sub.textContent = `${formatSize(row.entry.size)} - ${left}`;
             }
             grow.append(name, sub);
+            const dl = row.dl;
+            if (dl) {
+                const bar = document.createElement("div");
+                bar.className = "progress";
+                bar.setAttribute("role", "progressbar");
+                bar.setAttribute("aria-label", `Downloading ${row.meta ? row.meta.name : "file"}`);
+                bar.setAttribute("aria-valuemin", "0");
+                bar.setAttribute("aria-valuemax", "100");
+                const fill = document.createElement("i");
+                bar.append(fill);
+                dl.bar = bar;
+                dl.fill = fill;
+                dl.label = sub;
+                grow.append(bar);
+                this.paintDl(dl);
+            }
             li.append(row.thumb && row.meta ? this.thumbButton(row, row.meta.name) : this.iconBox(fileKind(row.meta ? row.meta.type : "")), grow, ...(row.manual && !row.thumb && row.meta
                 ? [
                     this.actButton("Tap to preview", "i-img", row, () => {
@@ -534,7 +640,9 @@ export class FileShare {
                         });
                     }),
                 ]
-                : []), this.actButton("Download", "i-down", row, () => void this.download(row), !row.meta), this.actButton("Delete", "i-trash", row, () => void this.del(row)));
+                : []), dl
+                ? this.cancelButton(row, dl)
+                : this.actButton("Download", "i-down", row, () => void this.download(row), !row.meta || !isChunked(row.meta)), this.actButton("Delete", "i-trash", row, () => void this.del(row)));
             items.push(li);
         }
         list.replaceChildren(...items);

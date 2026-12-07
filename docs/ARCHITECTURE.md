@@ -52,7 +52,13 @@ Who does what:
 | `socket.ts` | WebSocket with reconnect and backoff. |
 | `crypto.ts` | AES-GCM, ECDH, HKDF, confirm code. No DOM, no network. |
 | `keyplan.ts` | One pure function: generate a key, ask for one, or wait. |
-| `files.ts` | Drop zone, upload, download, file list. |
+| `files.ts` | Drop zone, file list, wiring of uploads and downloads. |
+| `chunks.ts` | The chunk format: sizes, additional data, seal and open one chunk. |
+| `uploader.ts` | Upload session client: 3 chunks in flight, retries, waiting for the network, resume. |
+| `downloader.ts` | Fetches one sealed chunk at a time with a Range request and opens it. |
+| `save.ts` | Writes a download to disk: file picker, service worker relay, or a Blob. |
+| `resume.ts` | Small pure helpers: when a reconnect must keep transfers running, polling, the worker start race. |
+| `sw.js` | Service worker: relays decrypted chunks to a download, and takes shares. |
 | `ui.ts` | Small DOM helpers. |
 | `cmd/ferry` | Flags, wiring, start and graceful stop. |
 | `internal/web` | Serves the embedded page and `/healthz`. |
@@ -188,24 +194,74 @@ sequenceDiagram
 
 ### f. Sharing a file
 
+Files up to 10 GiB go in chunks, because a proxy such as Cloudflare caps one request body at 100 MB and a browser cannot hold 10 GiB in memory.
+
 ```mermaid
 sequenceDiagram
   participant A as Browser A
   participant F as files (HTTP)
   participant S as hub (server)
   participant B as Browser B
-  Note over A: encryptMeta (name, type, size) and encryptBytes (body)
-  A->>F: POST /api/rooms/RID/files with X-Meta header
-  Note over F: check origin and ids, reserve a slot, write temp file, rename
+  Note over A: encryptMeta (fid, name, type, size, v 2, chunk)
+  A->>F: POST /api/rooms/RID/uploads {size, chunk, meta}
+  Note over F: check room is live, limits and disk, reserve, make temp file
+  F-->>A: 201 {id: UID}
+  loop up to 3 chunks in flight, any order
+    Note over A: read 8 MiB slice, seal it
+    A->>F: PUT /uploads/UID/chunks/N (Content-Length = sealed size)
+    F-->>A: 204
+  end
+  A->>F: POST /uploads/UID/done
+  Note over F: every chunk stored? rename temp file to the blob
   F-->>A: 201 (id, expires)
   F->>S: OnEvent -> Broadcast
   S-->>A: file (data = entry JSON)
   S-->>B: file (data = entry JSON)
-  B->>F: GET /api/rooms/RID/files/ID
-  F-->>B: ciphertext bytes
-  Note over B: decryptBytes, then save as the decrypted name
+  loop each chunk, 2 ahead
+    B->>F: GET /files/ID with Range: bytes=i*S-(i*S+len-1)
+    F-->>B: 206, one sealed chunk
+    Note over B: openChunk, hand plaintext to the saver
+  end
   Note over B: delete: DELETE the same path, everyone gets file-gone
 ```
+
+#### Chunk format
+
+- Plaintext chunk size CHUNK is 8 MiB (8388608). The count is `max(1, ceil(size / CHUNK))`, so an empty file is one empty chunk. Chunk `i` holds plaintext bytes `[i*CHUNK, min(size, (i+1)*CHUNK))`.
+- Each chunk is sealed alone: `iv (12 random bytes) || AES-GCM ciphertext and tag (16)`. A sealed chunk is its plaintext length plus 28 bytes.
+- The additional data is the text `RID:file:FID:I:LAST`, where `LAST` is `1` for the final chunk and `0` otherwise. Every chunk is bound to its room, its file, its position and the end of the file, so a server cannot reorder chunks, swap them between files or cut the tail without a decryption failure.
+- The stored blob is the sealed chunks back to back. With `S = CHUNK + 28`, chunk `i` starts at byte `i*S`, every chunk but the last is exactly `S` bytes, and the blob is `size + 28*count` bytes.
+- The encrypted metadata carries `v: 2` and `chunk: 8388608`. Metadata without `v: 2` is an old-format file: the page shows "old format, cannot open". Old files expire within 24 hours and are not migrated.
+
+#### Upload sessions (internal/files/uploads.go)
+
+| Request | Answer |
+| --- | --- |
+| `POST /api/rooms/{rid}/uploads` with `{size, chunk, meta}` (`size` is the total sealed size) | 201 `{id}`. 404 room not live, 400 bad fields (size under 28, chunk outside 64 KiB+28 to 16 MiB+28), 413 over `-max-file`, 507 caps full or too much reserved by this network, 429 too many open uploads for this network, 503 server busy |
+| `PUT /uploads/{uid}/chunks/{n}` | 204. The body must have a `Content-Length` of exactly `S` (the remainder for the last chunk). Any order. A chunk sent again overwrites. 404 no such room or upload, 408 the chunk took over 5 minutes or stalled, 411 no length, 429 too many chunk bodies at once |
+| `GET /uploads/{uid}` | 200 `{have: [...]}` with the stored chunk numbers, so a client can resume |
+| `POST /uploads/{uid}/done` | 201 `{id, expires}` once every chunk is stored, then the `file` event goes out. 409 if chunks are missing. 500 if the file could not be put in place (the session is closed) |
+| `DELETE /uploads/{uid}` | 204, frees the reservation |
+
+An upload session reserves its bytes and one of the room's 20 file slots at create time. A session is swept after 1 hour without a chunk, or 12 hours after it was created, whatever its activity. The temp file is written at `n*S` for chunk `n`, so chunks may arrive in any order and never sit in memory beyond the chunk being received.
+
+Limits: 10 GiB plaintext per file, 20 GiB per room, 50 GiB per server, 20 files per room, 4 open uploads per network, 20 GiB reserved per network, 200 open uploads and 16 chunk bodies at once on the server. A free-disk check refuses a session that would leave less than 1 GiB free.
+
+#### Downloads
+
+`GET /api/rooms/{rid}/files/{id}` is served with `http.ServeContent`, so it answers a single `Range` request with 206. The page asks for one sealed chunk at a time (`Range: bytes=i*S-(i*S+len-1)`), keeps 2 chunks ahead, and opens each with its own position and the end marker. A missing chunk, a short body or a failed open stops the download with "file is corrupt or incomplete" or a decrypt error.
+
+`save.ts` picks the best way to write the plaintext, in this order:
+
+1. `showSaveFilePicker` (Chrome, Edge on desktop): the stream goes straight to the chosen file.
+2. The service worker relay: the page registers a token and a `MessagePort` with `sw.js`, then points a hidden iframe at `/dl/<token>`. The worker answers with an attachment response and asks the page for chunks. The page decrypts, so the worker never sees the key.
+3. A Blob in memory, only for files up to 1 GiB. A larger file in a browser with neither of the first two shows "too large for this browser".
+
+#### Staying alive
+
+- A reconnect of the WebSocket repeats `hello` and reloads the key. The page keeps running transfers when the room and the key bytes are the same; a different room or key cancels them.
+- An upload that cannot reach the server retries 6 times (0.5 s to 15 s), then shows "waiting for network..." and tries the session every 15 s for 10 minutes. When the server answers, the page asks `GET /uploads/{uid}` and sends only the missing chunks. A 404 then means the session expired: "the upload expired while offline".
+- If the reply to `done` is lost and the retry finds no session, the page looks for the file by its fid in the list (up to 3 s) and counts a hit as success.
 
 ## 3. Read the code in this order
 
@@ -219,7 +275,7 @@ sequenceDiagram
 | 6 | [internal/hub/hub.go](../internal/hub/hub.go) | `serve`: one read loop plus two helper goroutines per client. `enqueue` never blocks. | goroutines, channels, `select`, `sync.WaitGroup`, `sync.Mutex`, `context` cancellation, `websocket.Accept` |
 | 7 | [internal/hub/hub_test.go](../internal/hub/hub_test.go) | Real WebSocket clients against `httptest.Server`. Tests that no goroutines leak. | `httptest`, `-race` |
 | 8 | [internal/hub/keys_test.go](../internal/hub/keys_test.go) and [pairing_test.go](../internal/hub/pairing_test.go) | The rules for key-offer, key-reveal, key-grant and codes, written as tests. | test helpers |
-| 9 | [internal/files/files.go](../internal/files/files.go) | `upload`: size limits, temp file, rename. `guard`: checks before any disk access. | `http.MaxBytesReader`, `os.CreateTemp`, `os.Rename`, `regexp`, `PathValue`, struct tags and `encoding/json`, callbacks (`OnEvent`) |
+| 9 | [internal/files/files.go](../internal/files/files.go) | `createUpload`, `putChunk`, `finishUpload` (in uploads.go): limits, temp file, rename; `download` uses `http.ServeContent`. `guard`: checks before any disk access. | `http.MaxBytesReader`, `os.CreateTemp`, `os.Rename`, `regexp`, `PathValue`, struct tags and `encoding/json`, callbacks (`OnEvent`) |
 | 10 | [internal/files/files_test.go](../internal/files/files_test.go) | Limits, expiry and bad ids. | `t.TempDir`, `httptest.NewServer` |
 | 11 | [internal/web/web.go](../internal/web/web.go) and [web/embed.go](../web/embed.go) | How the page ends up inside the binary. | `embed`, `io/fs`, `http.FileServer` |
 | 12 | [web/src/keyplan.ts](../web/src/keyplan.ts) then [crypto.ts](../web/src/crypto.ts) | The smallest browser file, then the key exchange. | (TypeScript) pure functions |
@@ -245,7 +301,7 @@ All WebSocket messages are JSON: `{type, from, data, to?}`. The hub only reads `
 | `pair-create` | client to server | The hub only | Empty. |
 | `pair-error` | server to client | The client that asked | Text for the user, sent when the room is over the 5 codes per minute limit ("too many codes, wait a minute"). |
 | `pair-code` | server to client | The client that asked | 8-character code. |
-| `file` | server to clients | Everyone in the room, including the uploader | One file entry as JSON. |
+| `file` | server to clients | Everyone in the room, including the uploader | One file entry as JSON, sent when an upload session is done. |
 | `file-gone` | server to clients | Everyone in the room | The file id. |
 
 Any other type sent by a client is dropped. The server replaces `from` with the sender's real id, so a client cannot fake it.

@@ -6,10 +6,8 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -21,20 +19,35 @@ import (
 )
 
 const (
-	DefaultMaxBody  = 25 << 20
+	// DefaultMaxFile is 10 GiB of plaintext plus room for the per-chunk
+	// overhead of the sealed format.
+	DefaultMaxFile  = 10<<30 + 1<<20
 	DefaultMaxFiles = 20
-	DefaultMaxTotal = 100 << 20
+	DefaultMaxTotal = 20 << 30
 	// DefaultMaxStorage and DefaultMaxRooms bound the whole store.
-	DefaultMaxStorage = 2 << 30
+	DefaultMaxStorage = 50 << 30
 	DefaultMaxRooms   = 1000
 	DefaultTTL        = 24 * time.Hour
 	// DefaultMaxUploadsPerKey bounds uploads in flight per client key, so
 	// slow bodies from one network cannot use up the global caps.
 	DefaultMaxUploadsPerKey = 4
-	maxMeta                 = 2048
-	tmpPrefix               = ".tmp-"
-	// transferWait is the per-request body deadline for uploads and downloads.
-	transferWait = 10 * time.Minute
+	// DefaultMaxBodiesPerKey bounds chunk bodies in flight per client key.
+	DefaultMaxBodiesPerKey = 8
+	DefaultUploadIdle      = time.Hour
+	// DefaultUploadMaxAge is the hard lifetime of an upload session, however
+	// active it is.
+	DefaultUploadMaxAge = 12 * time.Hour
+	// DefaultMaxReservedPerKey bounds the bytes one network may hold in open
+	// sessions.
+	DefaultMaxReservedPerKey = 20 << 30
+	// DefaultMaxBodies bounds chunk bodies being received across all keys.
+	DefaultMaxBodies = 16
+	// DefaultChunkTimeout is the hard deadline for receiving one chunk.
+	DefaultChunkTimeout = 5 * time.Minute
+	// DefaultMaxSessions bounds open upload sessions on the whole server.
+	DefaultMaxSessions = 200
+	maxMeta            = 2048
+	tmpPrefix          = ".tmp-"
 )
 
 var (
@@ -59,7 +72,8 @@ type roomFiles struct {
 
 // Store keeps blobs in one directory and their index in memory.
 type Store struct {
-	MaxBody  int64
+	// MaxFile caps one file's ciphertext size.
+	MaxFile  int64
 	MaxFiles int
 	MaxTotal int64
 	TTL      time.Duration
@@ -77,8 +91,28 @@ type Store struct {
 	// uses. When nil, uploads are not limited per client.
 	KeyOf func(*http.Request) string
 
-	// MaxUploadsPerKey caps uploads in flight per client key.
+	// MaxUploadsPerKey caps open upload sessions per client key,
+	// MaxBodiesPerKey the chunk bodies being received per key.
 	MaxUploadsPerKey int
+	MaxBodiesPerKey  int
+
+	// UploadIdle is how long a session may sit without a chunk before Sweep
+	// drops it.
+	UploadIdle time.Duration
+
+	// UploadMaxAge is the hard lifetime of a session from its creation.
+	UploadMaxAge time.Duration
+
+	// MaxReservedPerKey caps the bytes held by open sessions of one client
+	// key, MaxBodies the chunk bodies received at once on the whole server,
+	// MaxSessions the open sessions on the whole server.
+	MaxReservedPerKey int64
+	MaxBodies         int
+	MaxSessions       int
+
+	// ChunkTimeout is the hard deadline for receiving one chunk body, on top
+	// of the idle deadline.
+	ChunkTimeout time.Duration
 
 	// OnEvent is called after a change, with typ "file" (data is the Entry
 	// as JSON) or "file-gone" (data is the id). Set it before serving.
@@ -87,9 +121,21 @@ type Store struct {
 	dir string
 	now func() time.Time
 
-	mu      sync.Mutex
-	rooms   map[string]*roomFiles
-	uploads map[string]int // client key -> uploads in flight
+	// freeSpace reports free bytes on the data dir; tests replace it.
+	freeSpace func(dir string) (int64, error)
+	// rename moves a finished upload into place; tests replace it.
+	rename func(from, to string) error
+	// minSize is the least size of a session; tests lower it to use tiny files.
+	minSize int64
+
+	mu        sync.Mutex
+	rooms     map[string]*roomFiles
+	uploads   map[string]int   // client key -> open upload sessions
+	bodies    map[string]int   // client key -> chunk bodies being read
+	reserved  map[string]int64 // client key -> bytes held by open sessions
+	bodiesAll int              // chunk bodies being read, all keys
+	openCount int              // sessions open or being created
+	sessions  map[string]*session
 }
 
 // New prepares dir and empties it of blobs from an earlier run: the index
@@ -113,17 +159,30 @@ func New(dir string, now func() time.Time) (*Store, error) {
 		}
 	}
 	return &Store{
-		MaxBody:          DefaultMaxBody,
-		MaxFiles:         DefaultMaxFiles,
-		MaxTotal:         DefaultMaxTotal,
-		TTL:              DefaultTTL,
-		MaxStorage:       DefaultMaxStorage,
-		MaxRooms:         DefaultMaxRooms,
-		MaxUploadsPerKey: DefaultMaxUploadsPerKey,
-		dir:              dir,
-		now:              now,
-		rooms:            map[string]*roomFiles{},
-		uploads:          map[string]int{},
+		MaxFile:           DefaultMaxFile,
+		MaxFiles:          DefaultMaxFiles,
+		MaxTotal:          DefaultMaxTotal,
+		TTL:               DefaultTTL,
+		MaxStorage:        DefaultMaxStorage,
+		MaxRooms:          DefaultMaxRooms,
+		MaxUploadsPerKey:  DefaultMaxUploadsPerKey,
+		MaxBodiesPerKey:   DefaultMaxBodiesPerKey,
+		UploadIdle:        DefaultUploadIdle,
+		UploadMaxAge:      DefaultUploadMaxAge,
+		MaxReservedPerKey: DefaultMaxReservedPerKey,
+		MaxBodies:         DefaultMaxBodies,
+		MaxSessions:       DefaultMaxSessions,
+		ChunkTimeout:      DefaultChunkTimeout,
+		freeSpace:         freeSpace,
+		rename:            os.Rename,
+		minSize:           chunkOverhead,
+		dir:               dir,
+		now:               now,
+		rooms:             map[string]*roomFiles{},
+		uploads:           map[string]int{},
+		bodies:            map[string]int{},
+		reserved:          map[string]int64{},
+		sessions:          map[string]*session{},
 	}, nil
 }
 
@@ -176,6 +235,13 @@ func (s *Store) Sweep() {
 	var removed []gone
 	now := s.now()
 	s.mu.Lock()
+	var idle []*session
+	for uid, sess := range s.sessions {
+		if now.Sub(time.Unix(0, sess.last.Load())) >= s.UploadIdle || now.Sub(sess.created) >= s.UploadMaxAge {
+			idle = append(idle, sess)
+			s.claimLocked(uid, sess)
+		}
+	}
 	for rid, rf := range s.rooms {
 		for id, e := range rf.files {
 			if now.Before(e.Expires) || !s.removeBlob(id) {
@@ -189,6 +255,9 @@ func (s *Store) Sweep() {
 		}
 	}
 	s.mu.Unlock()
+	for _, sess := range idle {
+		sess.discard()
+	}
 	for _, g := range removed {
 		s.emit(g.rid, "file-gone", g.id)
 	}
@@ -211,15 +280,19 @@ func (s *Store) Run(ctx context.Context, interval time.Duration) {
 // Handler serves the /api/rooms/{rid}/files routes.
 func (s *Store) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /api/rooms/{rid}/files", s.guard(false, s.upload))
-	mux.HandleFunc("GET /api/rooms/{rid}/files/{id}", s.guard(true, s.download))
-	mux.HandleFunc("DELETE /api/rooms/{rid}/files/{id}", s.guard(true, s.remove))
+	mux.HandleFunc("POST /api/rooms/{rid}/uploads", s.guard(s.createUpload))
+	mux.HandleFunc("PUT /api/rooms/{rid}/uploads/{uid}/chunks/{n}", s.guard(s.putChunk))
+	mux.HandleFunc("GET /api/rooms/{rid}/uploads/{uid}", s.guard(s.haveChunks))
+	mux.HandleFunc("POST /api/rooms/{rid}/uploads/{uid}/done", s.guard(s.finishUpload))
+	mux.HandleFunc("DELETE /api/rooms/{rid}/uploads/{uid}", s.guard(s.cancelUpload))
+	mux.HandleFunc("GET /api/rooms/{rid}/files/{id}", s.guard(s.download))
+	mux.HandleFunc("DELETE /api/rooms/{rid}/files/{id}", s.guard(s.remove))
 	return mux
 }
 
 // guard checks the Origin and the path values before any handler runs, so
 // nothing reaches the file system with unvalidated input.
-func (s *Store) guard(needID bool, next http.HandlerFunc) http.HandlerFunc {
+func (s *Store) guard(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if o := r.Header.Get("Origin"); o != "" {
 			u, err := url.Parse(o)
@@ -232,9 +305,11 @@ func (s *Store) guard(needID bool, next http.HandlerFunc) http.HandlerFunc {
 			http.Error(w, "bad room id", http.StatusBadRequest)
 			return
 		}
-		if needID && !idPattern.MatchString(r.PathValue("id")) {
-			http.Error(w, "bad file id", http.StatusBadRequest)
-			return
+		for _, name := range []string{"id", "uid"} {
+			if v := r.PathValue(name); v != "" && !idPattern.MatchString(v) {
+				http.Error(w, "bad id", http.StatusBadRequest)
+				return
+			}
 		}
 		next(w, r)
 	}
@@ -246,7 +321,7 @@ func (s *Store) reserve(rid string, size int64) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
-	var used, roomUsed int64
+	var used, roomUsed, reserved int64
 	otherRooms, live, pending := 0, 0, 0
 	for id, rf := range s.rooms {
 		roomLive := 0
@@ -258,6 +333,7 @@ func (s *Store) reserve(rid string, size int64) int {
 			}
 		}
 		roomBytes += rf.pendingBytes
+		reserved += rf.pendingBytes
 		used += roomBytes
 		if id == rid {
 			live, pending, roomUsed = roomLive, rf.pending, roomBytes
@@ -267,6 +343,13 @@ func (s *Store) reserve(rid string, size int64) int {
 	}
 	if live+pending >= s.MaxFiles || roomUsed+size > s.MaxTotal ||
 		used+size > s.MaxStorage || otherRooms+1 > s.MaxRooms {
+		return http.StatusInsufficientStorage
+	}
+	free, err := s.freeSpace(s.dir)
+	if err != nil {
+		return http.StatusInternalServerError
+	}
+	if free-reserved < size+diskMargin {
 		return http.StatusInsufficientStorage
 	}
 	rf := s.rooms[rid]
@@ -287,139 +370,44 @@ func (s *Store) release(rid string, size int64) {
 	}
 }
 
-func (s *Store) acquireUpload(key string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.uploads[key] >= s.MaxUploadsPerKey {
+func acquire(m map[string]int, key string, limit int) bool {
+	if m[key] >= limit {
 		return false
 	}
-	s.uploads[key]++
+	m[key]++
 	return true
 }
 
-func (s *Store) releaseUpload(key string) {
+func drop(m map[string]int, key string) {
+	if m[key] <= 1 {
+		delete(m, key)
+		return
+	}
+	m[key]--
+}
+
+// acquireBody takes a slot for one chunk body: one of MaxBodies on the whole
+// server and, when the request has a client key, one of that key's.
+func (s *Store) acquireBody(key string, hasKey bool) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.uploads[key] <= 1 {
-		delete(s.uploads, key)
-		return
+	if s.bodiesAll >= s.MaxBodies {
+		return false
 	}
-	s.uploads[key]--
+	if hasKey && !acquire(s.bodies, key, s.MaxBodiesPerKey) {
+		return false
+	}
+	s.bodiesAll++
+	return true
 }
 
-// extendDeadline sets a transferWait deadline with set. Writers with no
-// deadline support (test recorders) are left alone.
-func extendDeadline(set func(time.Time) error) {
-	_ = set(time.Now().Add(transferWait))
-}
-
-func (s *Store) upload(w http.ResponseWriter, r *http.Request) {
-	rid := r.PathValue("rid")
-	if s.Live == nil || !s.Live(rid) {
-		http.Error(w, "no such room", http.StatusNotFound)
-		return
-	}
-	meta := r.Header.Get("X-Meta")
-	if meta == "" || len(meta) > maxMeta || !metaPattern.MatchString(meta) {
-		http.Error(w, "bad X-Meta header", http.StatusBadRequest)
-		return
-	}
-	if r.ContentLength < 0 {
-		http.Error(w, "Content-Length required", http.StatusLengthRequired)
-		return
-	}
-	if r.ContentLength > s.MaxBody {
-		http.Error(w, "file too large", http.StatusRequestEntityTooLarge)
-		return
-	}
-	if s.KeyOf != nil {
-		key := s.KeyOf(r)
-		if !s.acquireUpload(key) {
-			http.Error(w, "too many uploads at once", http.StatusTooManyRequests)
-			return
-		}
-		defer s.releaseUpload(key)
-	}
-	size := r.ContentLength
-	if st := s.reserve(rid, size); st != 0 {
-		http.Error(w, "storage is full", st)
-		return
-	}
-
-	committed := false
-	defer func() {
-		if !committed {
-			s.mu.Lock()
-			s.release(rid, size)
-			s.mu.Unlock()
-		}
-	}()
-
-	// a bounded time for the body, instead of a server-wide read timeout that
-	// would also kill WebSockets
-	extendDeadline(http.NewResponseController(w).SetReadDeadline)
-
-	id, err := newID()
-	if err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	tmp, err := os.CreateTemp(s.dir, tmpPrefix)
-	if err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	defer os.Remove(tmp.Name()) // no-op after a successful rename
-
-	body := http.MaxBytesReader(w, r.Body, s.MaxBody)
-	n, err := io.Copy(tmp, body)
-	cerr := tmp.Close()
-	var tooBig *http.MaxBytesError
-	switch {
-	case errors.As(err, &tooBig):
-		http.Error(w, "file too large", http.StatusRequestEntityTooLarge)
-		return
-	case err != nil:
-		http.Error(w, "upload failed", http.StatusBadRequest)
-		return
-	case cerr != nil:
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-
-	// the room may have emptied during a slow upload. Live takes the hub lock,
-	// so it must be called before s.mu, never under it.
-	if !s.Live(rid) {
-		http.Error(w, "no such room", http.StatusNotFound)
-		return
-	}
-	e := Entry{ID: id, Meta: meta, Size: n}
+func (s *Store) releaseBody(key string, hasKey bool) {
 	s.mu.Lock()
-	rf := s.rooms[rid]
-	if err := os.Rename(tmp.Name(), filepath.Join(s.dir, id)); err != nil {
-		s.mu.Unlock()
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
+	defer s.mu.Unlock()
+	s.bodiesAll--
+	if hasKey {
+		drop(s.bodies, key)
 	}
-	e.Expires = s.now().Add(s.TTL)
-	rf.files[id] = e
-	s.release(rid, size)
-	committed = true
-	s.mu.Unlock()
-
-	b, err := json.Marshal(e)
-	if err != nil {
-		// Entry holds only plain fields
-		panic(err)
-	}
-	s.emit(rid, "file", string(b))
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusCreated)
-	resp, _ := json.Marshal(struct {
-		ID      string    `json:"id"`
-		Expires time.Time `json:"expires"`
-	}{id, e.Expires})
-	w.Write(resp)
 }
 
 func (s *Store) lookup(rid, id string) (Entry, bool) {
@@ -442,19 +430,22 @@ func (s *Store) download(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	// one range per request: a multipart reply would break chunk slicing
+	if strings.Contains(r.Header.Get("Range"), ",") {
+		http.Error(w, "one range at a time", http.StatusRequestedRangeNotSatisfiable)
+		return
+	}
 	f, err := os.Open(filepath.Join(s.dir, e.ID))
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
 	defer f.Close()
-	extendDeadline(http.NewResponseController(w).SetWriteDeadline)
 	h := w.Header()
 	h.Set("Content-Type", "application/octet-stream")
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Cache-Control", "no-store")
-	h.Set("Content-Length", fmt.Sprint(e.Size))
-	io.Copy(w, f)
+	http.ServeContent(newIdleWriter(w), r, "", time.Time{}, f)
 }
 
 func (s *Store) remove(w http.ResponseWriter, r *http.Request) {
