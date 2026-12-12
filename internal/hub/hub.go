@@ -46,7 +46,8 @@ type client struct {
 	send   chan []byte
 	cancel context.CancelFunc
 	conn   *websocket.Conn
-	byAddr bool // joined the network room of its address, not by room id or code
+	byAddr bool    // joined the network room of its address, not by room id or code
+	local  *bucket // rate limit for rtc, local-file and local-gone
 }
 
 type room struct {
@@ -73,6 +74,9 @@ type Hub struct {
 	// use it to simulate a race.
 	afterAccept func()
 
+	// now is the clock for rate limits; tests replace it.
+	now func() time.Time
+
 	mu       sync.Mutex
 	rooms    map[string]*room  // rid -> room
 	ipRooms  map[string]string // ipKey -> rid
@@ -86,6 +90,7 @@ func New() *Hub {
 	return &Hub{
 		PingInterval: 30 * time.Second,
 		Pairs:        pair.New(time.Now),
+		now:          time.Now,
 		rooms:        map[string]*room{},
 		ipRooms:      map[string]string{},
 
@@ -281,7 +286,12 @@ func (h *Hub) leave(key string, c *client) {
 
 // directed types go to the one client named in To, never to the sender.
 func directed(t string) bool {
-	return t == "key-offer" || t == "key-reveal" || t == "key-grant"
+	return t == "key-offer" || t == "key-reveal" || t == "key-grant" || t == "rtc"
+}
+
+// localType reports the types that carry local P2P handshakes and metadata.
+func localType(t string) bool {
+	return t == "rtc" || t == "local-file" || t == "local-gone"
 }
 
 func (h *Hub) relay(key string, from *client, raw []byte) {
@@ -302,8 +312,13 @@ func (h *Hub) relay(key string, from *client, raw []byte) {
 		from.enqueue(encode(Message{Type: "pair-code", Data: code}))
 		return
 	}
-	if m.Type != "text" && m.Type != "key-request" && m.Type != "presence" && !directed(m.Type) {
+	if m.Type != "text" && m.Type != "key-request" && m.Type != "presence" && !localType(m.Type) && !directed(m.Type) {
 		return
+	}
+	if localType(m.Type) {
+		if len(m.Data) > dataCaps[m.Type] || !from.local.allow(h.now()) {
+			return
+		}
 	}
 	m.From = from.id
 	// never trust a client's own via
@@ -459,7 +474,7 @@ func (h *Hub) serve(parent context.Context, conn *websocket.Conn, rid, netKey st
 	conn.SetReadLimit(readLimit)
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
-	c := &client{id: id, send: make(chan []byte, sendBuffer), cancel: cancel, conn: conn, byAddr: rid == ""}
+	c := &client{id: id, send: make(chan []byte, sendBuffer), cancel: cancel, conn: conn, byAddr: rid == "", local: newBucket(h.now())}
 	if !h.track(c) {
 		conn.Close(websocket.StatusGoingAway, "server shutting down")
 		return
