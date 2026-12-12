@@ -71,6 +71,10 @@
       </section>
       <section class="col-files">
       <div class="section-label"><h2>Files</h2><span>expire after 24 h</span></div>
+      <div id="local-box" class="local-box" hidden>
+        <div class="section-label"><h2>On this network</h2><span>only while the sender is online</span></div>
+        <div class="card"><ul id="local-list" class="file-list"></ul></div>
+      </div>
       <div id="drop-zone" class="card disabled">
         <input id="file-input" type="file" multiple hidden disabled>
         <button id="pick-btn" class="row add-row" type="button" disabled>
@@ -140,6 +144,20 @@
           <span id="ask-join-hint" class="switch-hint">Off: devices on your Wi-Fi join by themselves. On: you approve each one.</span>
         </span>
         <input id="ask-join" type="checkbox" role="switch" aria-describedby="ask-join-hint">
+      </label>
+      <label class="switch-row">
+        <span class="switch-text">
+          <span>Send over local network</span>
+          <span id="local-on-hint" class="switch-hint">On: files go straight to your devices on this Wi-Fi when they are open. Off: files always go through the server.</span>
+        </span>
+        <input id="local-on" type="checkbox" role="switch" aria-describedby="local-on-hint">
+      </label>
+      <label class="switch-row">
+        <span class="switch-text">
+          <span>Encrypt local transfers</span>
+          <span id="local-enc-hint" class="switch-hint">Off is faster on slow devices. Your Wi-Fi link is still encrypted by the browser, but not end to end. Files through the server are always encrypted.</span>
+        </span>
+        <input id="local-enc" type="checkbox" role="switch" aria-describedby="local-enc-hint">
       </label>
       <div class="btns">
         <button id="forget-btn" class="btn danger" type="button" hidden>Forget this device</button>

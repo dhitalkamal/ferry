@@ -1,11 +1,13 @@
 // Sealed signal helpers for the same-LAN peer connections.
 
+import { FID_RE } from "./p2pframe.js";
 import { b64uDecode, b64uEncode, decryptBytes, encryptBytes } from "./crypto.js";
 
 export type Signal =
   | { k: "offer" | "answer"; sdp: string }
   | { k: "ice"; c: RTCIceCandidateInit }
-  | { k: "want" }; // the non-offerer asks the offerer to start
+  | { k: "want" } // the non-offerer asks the offerer to start
+  | { k: "upload"; fid: string }; // the receiver asks the sender to upload fid to the server
 
 const enc = new TextEncoder();
 const dec = new TextDecoder("utf-8", { fatal: true });
@@ -32,6 +34,7 @@ export async function openSignal(key: CryptoKey, rid: string, from: string, to: 
       return { k: m.k, sdp: m.sdp };
     }
     if (m.k === "want") return { k: "want" };
+    if (m.k === "upload" && typeof m.fid === "string" && FID_RE.test(m.fid)) return { k: "upload", fid: m.fid };
     if (m.k === "ice" && m.c !== null && typeof m.c === "object") {
       return { k: "ice", c: m.c as RTCIceCandidateInit };
     }

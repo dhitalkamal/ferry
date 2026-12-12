@@ -173,6 +173,8 @@ export class FileShare {
   private gone = new GoneSet();
   private previewRow: Row | null = null;
   private thumbLimit = new Limiter(2);
+  // true means the file was taken for a local transfer instead of an upload
+  routeFile?: (f: File) => boolean;
 
   constructor(private els: FileEls) {
     els.pick.addEventListener("click", () => els.input.click());
@@ -404,8 +406,15 @@ export class FileShare {
         this.els.say(`${f.name} is over 10 GB and was not sent`);
         continue;
       }
+      if (this.routeFile?.(f)) continue;
       this.queue.push(f);
     }
+    void this.pump();
+  }
+
+  // an upload that skips the local route (a local file sent to the server)
+  uploadNow(f: File): void {
+    this.queue.push(f);
     void this.pump();
   }
 

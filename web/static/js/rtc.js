@@ -11,6 +11,8 @@ export class RtcManager {
     // Called once for every channel that opens, on both sides, whoever started
     // it. The app attaches serve() here.
     onChannel = () => { };
+    // A peer asks us to upload a file we hold to the server (its direct try failed).
+    onUpload = () => { };
     peers = new Map();
     chains = new Map(); // outgoing signals, one chain per peer
     early = new Map();
@@ -70,10 +72,16 @@ export class RtcManager {
                 await this.onIce(from, sig.c);
             else if (sig.k === "want")
                 await this.onWant(from);
+            else if (sig.k === "upload")
+                this.onUpload(from, sig.fid);
         }
         catch {
             // a bad or stale signal must never break the socket handler
         }
+    }
+    // sends one sealed signal; no connection is needed
+    signal(to, sig) {
+        return this.emit(to, sig);
     }
     drop(peer) {
         this.dropEarly(peer);

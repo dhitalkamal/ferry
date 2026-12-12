@@ -20,6 +20,7 @@ const streamOpts = (o, signal) => ({
     signal,
     onProgress: o.onProgress,
 });
+const makeStream = (o, signal) => (o.source ? o.source(signal) : chunkStream(streamOpts(o, signal)));
 // The caller must invoke this straight from the click handler: the picker
 // needs the user gesture, so nothing may be awaited before it.
 export function saveDownload(o) {
@@ -52,7 +53,7 @@ async function saveWithPicker(o, pick) {
         throw err;
     }
     const writable = await handle.createWritable();
-    await chunkStream(streamOpts(o, o.signal)).pipeTo(writable, { signal: o.signal });
+    await makeStream(o, o.signal).pipeTo(writable, { signal: o.signal });
     return "saved";
 }
 async function viaWorkerOrBlob(o, sw) {
@@ -72,7 +73,7 @@ async function saveViaWorker(o, sw) {
     const inner = new AbortController();
     const relay = () => inner.abort();
     o.signal.addEventListener("abort", relay);
-    const reader = chunkStream(streamOpts(o, inner.signal)).getReader();
+    const reader = makeStream(o, inner.signal).getReader();
     let iframe = null;
     let ping;
     let startedOk;
@@ -175,7 +176,7 @@ async function saveAsBlob(o) {
     if (o.meta.size > BLOB_LIMIT)
         throw new UserError(TOO_LARGE);
     const parts = [];
-    const reader = chunkStream(streamOpts(o, o.signal)).getReader();
+    const reader = makeStream(o, o.signal).getReader();
     for (;;) {
         const r = await reader.read();
         if (r.done)

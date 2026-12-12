@@ -320,7 +320,8 @@ test("both call channel() at once: one pc pair, both resolve", async () => {
 test("a want for an existing entry is ignored", async () => {
   const { key, sent, pcs, m } = await setup("a");
   m.channel("b").catch(() => {});
-  await tick();
+  // sealing is async; under load the offer can take longer than one tick
+  await until(() => sent.length > 0);
   const before = sent.length;
   await m.onSignal("b", await sealSignal(key, RID, "b", "a", { k: "want" }));
   await tick();
@@ -357,4 +358,18 @@ test("ice that arrives before its offer is kept and applied", async () => {
   await m.onSignal("a", await sealSignal(key, RID, "a", "b", { k: "offer", sdp: "o" }));
   assert.ok(pcs[0].calls.some((c) => c[0] === "ice" && c[1] === "early"));
   m.closeAll();
+});
+
+test("an upload signal reaches onUpload; signal() seals one for the peer", async () => {
+  const { key, sent, pcs, m } = await setup("a");
+  const got = [];
+  m.onUpload = (peer, fid) => got.push([peer, fid]);
+  const fid = "ffffffffffffffffffffff";
+  await m.onSignal("b", await sealSignal(key, RID, "b", "a", { k: "upload", fid }));
+  assert.deepEqual(got, [["b", fid]]);
+  await m.signal("b", { k: "upload", fid });
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].to, "b");
+  assert.deepEqual(await openSignal(key, RID, "a", "b", sent[0].data), { k: "upload", fid });
+  assert.equal(pcs.length, 0);
 });
