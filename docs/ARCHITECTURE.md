@@ -12,13 +12,18 @@ flowchart LR
     crypto[crypto.ts]
     keyplan[keyplan.ts]
     files_ts[files.ts]
+    local[localfiles.ts]
+    rtc[rtc.ts]
     ui[ui.ts]
     main --> socket
     main --> crypto
     main --> keyplan
     main --> files_ts
+    main --> local
+    main --> rtc
     main --> ui
     files_ts --> crypto
+    local --> rtc
   end
 
   subgraph Server["Go binary"]
@@ -44,6 +49,8 @@ flowchart LR
   files -.->|"OnEvent: file, file-gone"| hub
 ```
 
+The data channel between two browsers (rtc.ts on both sides) is not in this picture: it runs device to device, and only the sealed handshake passes through the hub.
+
 Who does what:
 
 | Part | Job |
@@ -60,11 +67,19 @@ Who does what:
 | `save.ts` | Writes a download to disk: file picker, service worker relay, or a Blob. |
 | `resume.ts` | Small pure helpers: when a reconnect must keep transfers running, polling, the worker start race. |
 | `sw.js` | Service worker: relays decrypted chunks to a download, and takes shares. |
+| `rtc.ts` | Peer connections to other devices of the room: offer, answer, candidates, one data channel per peer. No STUN or TURN. |
+| `rtcsignal.ts` | The signal shapes (`offer`, `answer`, `ice`, `want`, `upload`), who offers (the lower id), and sealing them with the room key. |
+| `p2pframe.ts` | Wire format on the data channel: control messages and the binary frame header. No DOM, no crypto. |
+| `p2p.ts` | Sender: answers `get` with `start`, frames and `end`, with backpressure and an ack window. |
+| `p2ppull.ts` | Receiver: sends `get`, checks and joins the frames, opens each chunk, sends `ack`, returns a stream. |
+| `localplan.ts` | Pure decisions for local transfers: the two settings, the route, sealed `local-file` and `local-gone`, the fallback rule, caps. |
+| `localfiles.ts` | `LocalShare`: files this device holds, files others announced, downloads, the upload request on fallback. |
+| `localview.ts` | DOM for the "On this network" list and the two switches. |
 | `ui.ts` | Small DOM helpers. |
 | `cmd/ferry` | Flags, wiring, start and graceful stop. |
 | `internal/web` | Serves the embedded page and `/healthz`. |
 | `internal/room` | Turns a request into a network room key. |
-| `internal/hub` | Rooms, clients, relay of messages. |
+| `internal/hub` | Rooms, clients, relay of messages, the size caps and rate limit for `rtc`, `local-file` and `local-gone` (`limit.go`). |
 | `internal/pair` | Short single-use pairing codes. |
 | `internal/files` | Stores encrypted blobs on disk. |
 
@@ -272,6 +287,59 @@ Limits: 10 GiB plaintext per file, 20 GiB per room, 50 GiB per server, 20 files 
 - An upload that cannot reach the server retries 6 times (0.5 s to 15 s), then shows "waiting for network..." and tries the session every 15 s for 10 minutes. When the server answers, the page asks `GET /uploads/{uid}` and sends only the missing chunks. A 404 then means the session expired: "the upload expired while offline".
 - If the reply to `done` is lost and the retry finds no session, the page looks for the file by its fid in the list (up to 3 s) and counts a hit as success.
 
+### g. Local transfer
+
+This is lettered g because (d) is already the home room flow. When two devices of a room are on the same network, a file goes over a WebRTC data channel and the server only relays the handshake. The sender holds the file in its page and announces it; nothing is uploaded.
+
+```mermaid
+sequenceDiagram
+  participant A as Sender A (lower id)
+  participant S as hub (server)
+  participant B as Receiver B
+  Note over A: peers > 1, setting on, key ready: keep the File, seal {fid, name, type, size, enc, ts}
+  A->>S: local-file (data = sealed announce)
+  S-->>B: local-file (from = A)
+  Note over B: lists it under "On this network". User presses Download
+  Note over B: B has the higher id, so it cannot offer
+  B->>S: rtc (to = A, sealed {k: want})
+  S-->>A: rtc (from = B)
+  Note over A: createDataChannel, createOffer
+  A->>S: rtc (to = B, sealed offer)
+  S-->>B: rtc (offer)
+  B->>S: rtc (to = A, sealed answer)
+  S-->>A: rtc (answer)
+  A->>S: rtc (sealed ice, as found)
+  B->>S: rtc (sealed ice, as found)
+  Note over A,B: no ICE servers: host candidates only. The channel opens, DTLS runs
+  B->>A: get (fid)
+  A-->>B: start (fid, size, enc)
+  loop each 8 MiB chunk, at most 2 not yet acked
+    A-->>B: binary frames (up to 64 KiB each, last flag on the final one)
+    Note over B: check order, open the chunk if enc, hand it to the saver
+    B->>A: ack (fid, chunk)
+  end
+  A-->>B: end (fid)
+  Note over B,A: if the channel cannot open or breaks early (not a cancel, decrypt or sender error)
+  B->>S: rtc (to = A, sealed {k: upload, fid})
+  S-->>A: rtc (upload)
+  Note over A: uploads the file the normal way (f), everyone gets file
+```
+
+Notes:
+
+- The lower id makes the offer so two devices that start together do not collide. If the higher id wants a channel it sends `want` and the lower id offers.
+- Every `rtc` payload is sealed with the room key, with the additional data `RID:rtc:FROM:TO`. A signal made for one pair cannot be replayed to another pair, and the server cannot change the DTLS fingerprint inside an offer or answer. A signal that does not open is dropped.
+- A channel that is not open after 10 s fails. A device keeps at most 8 peer connections.
+- The receiver pulls. `get` and `cancel` go from receiver to sender. The sender answers `start`, then frames, then `end`, or `err` with a short text.
+- A frame is 1 byte version (1), 22 bytes fid, 4 bytes chunk index, 4 bytes frame index, 1 byte flags (bit 0 is the last frame of the chunk), then up to 64 KiB of payload. Numbers are big endian.
+- With `enc` true each chunk is sealed as in the chunk format of (f), so the receiver opens it with the same additional data. With `enc` false the chunk bytes go as they are and DTLS is the only protection. The sender's setting is in the announcement, and the receiver refuses a `start` that disagrees with it.
+- The sender stops reading ahead when the channel buffer is over 4 MiB (resumes under 1 MiB) and when 2 chunks are not acked.
+- The server does not replay `local-file`. A device that joins later hears nothing, so a sender announces again when the peer count goes up and when the key is set after a new `hello`. A device drops what a peer announced when that peer leaves, and the sender removes an entry with `local-gone`.
+
+#### Why there are no ICE servers
+
+`RTCPeerConnection` gets `iceServers: []`. It then only uses host candidates (addresses of this device, or mDNS names), so a connection works only when the two devices can reach each other on the local network, and nothing leaves that network. With no STUN server, the browser never asks anyone for its public IP, so the page does not learn or leak it. There is no TURN relay, so the bytes never pass through a third machine. If the devices cannot connect, the fallback above sends the file through the server.
+
 ## 3. Read the code in this order
 
 | # | File | Look for | Go concepts |
@@ -312,6 +380,11 @@ All WebSocket messages are JSON: `{type, from, data, to?, via?}`. The hub only r
 | `pair-code` | server to client | The client that asked | 8-character code. |
 | `file` | server to clients | Everyone in the room, including the uploader | One file entry as JSON, sent when an upload session is done. |
 | `file-gone` | server to clients | Everyone in the room | The file id. |
+| `rtc` | client to server to one client | Only the client named in `to` (same room, not the sender). Not replayed. Max 16 KiB of data. | A sealed signal (base64url of iv + AES-GCM, additional data `RID:rtc:FROM:TO`) of JSON `{k: "offer"\|"answer", sdp}`, `{k: "ice", c}`, `{k: "want"}` or `{k: "upload", fid}`. |
+| `local-file` | client to server to clients | Everyone in the room except the sender. Not replayed. Max 4 KiB of data. | A sealed announcement (additional data `RID:local-file`) of JSON `{fid, name, type, size, enc, ts}`. |
+| `local-gone` | client to server to clients | Everyone in the room except the sender. Not replayed. Max 512 B of data. | A sealed file id (additional data `RID:local-gone`). |
+
+`rtc`, `local-file` and `local-gone` share one rate limit per client: a bucket of 60 messages that refills at 20 a second (`internal/hub/limit.go`). A message over its size cap, or sent with an empty bucket, is dropped without an answer. The hub never opens `data`, so it cannot tell a real signal from noise; the receiving page drops anything that does not open.
 
 Any other type sent by a client is dropped. The server replaces `from` with the sender's real id and sets `via` itself (empty on everything but a `key-request` from a client that joined by address), so a client cannot fake either.
 

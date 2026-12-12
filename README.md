@@ -3,7 +3,7 @@
 A no-login shared clipboard. Open the page on two devices and what you type or drop on one shows up on the other.
 
 - Text and files move between devices on the same network, or between devices linked by a code or QR link.
-- Everything is end-to-end encrypted: the browser holds the key, the server only sees ciphertext.
+- Everything is end-to-end encrypted: the browser holds the key, the server only sees ciphertext. The one opt-in exception is a local transfer with "Encrypt local transfers" off; see [Local transfers](#local-transfers).
 - No accounts. One Go binary serves the page and the relay.
 
 New to the code? Start with the [architecture tour](docs/ARCHITECTURE.md).
@@ -107,6 +107,42 @@ Other buttons on the clipboard bar: Paste reads your system clipboard (the brows
 ## Device names
 
 Each device has a name, stored in the browser as `ferry:name`. It starts as a guess from the browser ("iPhone", "iPad", "Android phone", "Android tablet", "Mac", "Windows PC", "Linux PC", or "This device"). Click the device count in the header to open the Devices sheet. There you can edit the name (1 to 32 characters) and see the other devices by name.
+
+## Local transfers
+
+When two devices of the same room are on the same Wi-Fi, a dropped file can go straight from one browser to the other over a WebRTC data channel. The server never gets the file. It only relays the handshake.
+
+What happens:
+
+- You drop a file on a device that has the room key and sees at least one other device in the room. The file stays on that device and shows in the list "On this network" on the other devices, with a Download button. Nothing is uploaded.
+- When another device presses Download, the two browsers connect directly and the file streams across, one 8 MiB chunk at a time.
+- The two browsers connect only on the same local network. Ferry gives WebRTC no STUN or TURN servers, so only local addresses are tried and no one is asked for your public IP.
+
+Settings (Devices sheet, stored per device in `localStorage`):
+
+| Setting | Key | Default | Meaning |
+| --- | --- | --- | --- |
+| Send over local network | `ferry:local` | On | Off: files you drop always go through the server. |
+| Encrypt local transfers | `ferry:local-enc` | On | Off: Ferry skips its own AES-GCM layer for files you send locally. The sender's setting decides. |
+
+The sender must keep the page open. The file lives in that tab. If the tab closes, the list entry goes away on the other devices and a download in progress stops. "Stop sharing" removes the entry by hand.
+
+When a file still goes through the server (encrypted, kept 24 hours):
+
+- "Send over local network" is off on the sending device.
+- No other device is in the room when you drop the file, or the device has no key yet.
+- The device already shares 50 files locally.
+- You press "Upload to server" on a local file.
+- A direct download could not connect, for example the two devices are on different networks or a firewall blocks the link. The receiver then asks the sender to upload the file, and the sender does so by itself while its page is open. A cancel, a decrypt error or a refusal by the sender does not trigger this.
+
+Security with local transfers:
+
+- With "Encrypt local transfers" on, each chunk is sealed with the room key before it is sent, as for server uploads.
+- With it off, the bytes are protected by WebRTC's DTLS between the two browsers, not by Ferry's room key. A device on your Wi-Fi cannot read the stream, but Ferry's end-to-end layer is not there.
+- The handshake (offer, answer and candidates) is sealed with the room key, and each message is bound to the room, the sender and the receiver. The server cannot swap the DTLS fingerprint, so it cannot sit in the middle.
+- The file name, type and size in the "On this network" list are sealed with the room key too.
+- Server uploads and clipboard text are always end-to-end encrypted, whatever these settings say.
+- The hub accepts `rtc` up to 16 KiB, `local-file` up to 4 KiB and `local-gone` up to 512 B, and at most 20 of these messages a second per device (burst 60). It never opens them.
 
 ## Who can see your clipboard
 
