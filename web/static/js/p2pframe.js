@@ -4,6 +4,8 @@ export const FID_LEN = 22;
 export const HEADER_LEN = 1 + FID_LEN + 4 + 4 + 1;
 export const MAX_PAYLOAD = 64 * 1024;
 export const FLAG_LAST = 1;
+// chunks the sender may have un-acked; the receiver refuses frames past it
+export const WINDOW = 2;
 export const FID_RE = /^[A-Za-z0-9_-]{22}$/;
 export function encodeFrame(f) {
     if (!FID_RE.test(f.fid))
@@ -61,6 +63,10 @@ export function parseControl(data) {
         case "cancel":
         case "end":
             return { t: o.t, fid: o.fid };
+        case "ack":
+            if (typeof o.chunk !== "number" || !Number.isSafeInteger(o.chunk) || o.chunk < 0)
+                return null;
+            return { t: "ack", fid: o.fid, chunk: o.chunk };
         case "start":
             if (typeof o.size !== "number" || typeof o.enc !== "boolean")
                 return null;

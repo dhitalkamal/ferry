@@ -1,7 +1,11 @@
 // Peer connection manager for same-LAN transfers. The hub only relays sealed
 // signals; no STUN or TURN, so a connection exists only on the same network.
 
-import { b64uDecode, b64uEncode, decryptBytes, encryptBytes } from "./crypto.js";
+import { isOfferer, openSignal, sealSignal } from "./rtcsignal.js";
+import type { Signal } from "./rtcsignal.js";
+
+export { isOfferer, openSignal, sealSignal, signalAad } from "./rtcsignal.js";
+export type { Signal } from "./rtcsignal.js";
 
 export const MAX_PEERS = 8;
 export const OPEN_TIMEOUT_MS = 10000;
@@ -15,43 +19,6 @@ export interface RtcDeps {
   timeoutMs?: number;
 }
 
-export type Signal =
-  | { k: "offer" | "answer"; sdp: string }
-  | { k: "ice"; c: RTCIceCandidateInit };
-
-const enc = new TextEncoder();
-const dec = new TextDecoder("utf-8", { fatal: true });
-
-export const signalAad = (rid: string, from: string, to: string): string => `${rid}:rtc:${from}:${to}`;
-
-// the lower id makes the offer, so simultaneous starts do not collide
-export function isOfferer(self: string, peer: string): boolean {
-  return self < peer;
-}
-
-export async function sealSignal(key: CryptoKey, rid: string, from: string, to: string, sig: Signal): Promise<string> {
-  const plain = enc.encode(JSON.stringify(sig));
-  return b64uEncode(await encryptBytes(key, signalAad(rid, from, to), plain));
-}
-
-// returns null for anything that does not open or does not have the right shape
-export async function openSignal(key: CryptoKey, rid: string, from: string, to: string, data: string): Promise<Signal | null> {
-  try {
-    const plain = await decryptBytes(key, signalAad(rid, from, to), b64uDecode(data));
-    const m = JSON.parse(dec.decode(plain)) as Record<string, unknown> | null;
-    if (m === null || typeof m !== "object") return null;
-    if ((m.k === "offer" || m.k === "answer") && typeof m.sdp === "string") {
-      return { k: m.k, sdp: m.sdp };
-    }
-    if (m.k === "ice" && m.c !== null && typeof m.c === "object") {
-      return { k: "ice", c: m.c as RTCIceCandidateInit };
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
 interface Entry {
   pc: RTCPeerConnection;
   queue: RTCIceCandidateInit[];
@@ -61,32 +28,56 @@ interface Entry {
   resolve: (ch: RTCDataChannel) => void;
   reject: (e: Error) => void;
   timer: ReturnType<typeof setTimeout>;
-  announced: boolean; // onChannel already called for the remote-opened channel
-  remote: boolean; // the peer made the offer
+  announced: boolean; // onChannel already called
+  remote: boolean; // the peer makes the offer
+  gotOffer: boolean; // an offer is being, or was, applied
+  localSent: boolean; // our offer or answer is in the send chain
+  outIce: RTCIceCandidateInit[]; // candidates found before the local description went out
 }
 
+const EARLY_MAX = 64;
+const EARLY_MS = 10000;
+
 export class RtcManager {
+  // Called once for every channel that opens, on both sides, whoever started
+  // it. The app attaches serve() here.
   onChannel: (peer: string, ch: RTCDataChannel) => void = () => {};
   private peers = new Map<string, Entry>();
+  private chains = new Map<string, Promise<void>>(); // outgoing signals, one chain per peer
+  private early = new Map<string, { list: RTCIceCandidateInit[]; timer: ReturnType<typeof setTimeout> }>();
 
   constructor(private d: RtcDeps) {}
 
+  // Resolves when the channel to this peer is open, whoever started it. The
+  // higher id cannot offer, so it sends "want" and waits for the offer.
   async channel(peer: string): Promise<RTCDataChannel> {
     if (!this.d.key()) throw new Error("no room key");
     const have = this.peers.get(peer);
     if (have) return have.opened;
-    const e = this.create(peer, false);
-    if (isOfferer(this.d.self(), peer)) {
-      try {
-        e.ch = this.wire(peer, e, e.pc.createDataChannel("ferry", { ordered: true }));
-        const offer = await e.pc.createOffer();
-        await e.pc.setLocalDescription(offer);
-        if (this.peers.get(peer) === e) await this.emit(peer, { k: "offer", sdp: offer.sdp ?? "" });
-      } catch (err) {
-        this.fail(peer, e, err instanceof Error ? err : new Error("local connection failed"));
-      }
-    }
+    const offerer = isOfferer(this.d.self(), peer);
+    const e = this.create(peer, !offerer);
+    if (offerer) await this.startOffer(peer, e);
+    else void this.emit(peer, { k: "want" });
     return e.opened;
+  }
+
+  private async startOffer(peer: string, e: Entry): Promise<void> {
+    try {
+      e.ch = this.wire(peer, e, e.pc.createDataChannel("ferry", { ordered: true }));
+      const offer = await e.pc.createOffer();
+      await e.pc.setLocalDescription(offer);
+      if (this.peers.get(peer) === e) await this.sendLocal(peer, e, { k: "offer", sdp: offer.sdp ?? "" });
+    } catch (err) {
+      this.fail(peer, e, err instanceof Error ? err : new Error("local connection failed"));
+    }
+  }
+
+  // the offer or answer must leave before any candidate found while it was made
+  private async sendLocal(peer: string, e: Entry, sig: Signal): Promise<void> {
+    const first = this.emit(peer, sig);
+    e.localSent = true;
+    for (const c of e.outIce.splice(0)) void this.emit(peer, { k: "ice", c });
+    await first;
   }
 
   async onSignal(from: string, data: string): Promise<void> {
@@ -99,17 +90,20 @@ export class RtcManager {
       if (sig.k === "offer") await this.onOffer(from, sig.sdp);
       else if (sig.k === "answer") await this.onAnswer(from, sig.sdp);
       else if (sig.k === "ice") await this.onIce(from, sig.c);
+      else if (sig.k === "want") await this.onWant(from);
     } catch {
       // a bad or stale signal must never break the socket handler
     }
   }
 
   drop(peer: string): void {
+    this.dropEarly(peer);
     const e = this.peers.get(peer);
     if (e) this.fail(peer, e, new Error("peer left"));
   }
 
   closeAll(): void {
+    for (const peer of [...this.early.keys()]) this.dropEarly(peer);
     for (const [peer, e] of [...this.peers]) this.fail(peer, e, new Error("local connection closed"));
   }
 
@@ -117,16 +111,22 @@ export class RtcManager {
     // an offer from a higher id means that peer broke the rule; ignore it
     if (isOfferer(this.d.self(), from)) return;
     let e = this.peers.get(from);
-    if (e && e.remote) return; // one offer per connection
-    if (e) this.fail(from, e, new Error("replaced by incoming offer"));
-    e = this.create(from, true);
+    if (e?.gotOffer) return; // one offer per connection
+    // an entry made by our own channel() call is used, not replaced
+    if (!e) {
+      e = this.create(from, true);
+      const early = this.early.get(from);
+      if (early) e.queue.push(...early.list);
+      this.dropEarly(from);
+    }
+    e.gotOffer = true;
     try {
       await e.pc.setRemoteDescription({ type: "offer", sdp });
       e.remoteSet = true;
       await this.flush(e);
       const answer = await e.pc.createAnswer();
       await e.pc.setLocalDescription(answer);
-      if (this.peers.get(from) === e) await this.emit(from, { k: "answer", sdp: answer.sdp ?? "" });
+      if (this.peers.get(from) === e) await this.sendLocal(from, e, { k: "answer", sdp: answer.sdp ?? "" });
     } catch (err) {
       this.fail(from, e, err instanceof Error ? err : new Error("local connection failed"));
     }
@@ -146,12 +146,34 @@ export class RtcManager {
 
   private async onIce(from: string, c: RTCIceCandidateInit): Promise<void> {
     const e = this.peers.get(from);
-    if (!e) return;
+    if (!e) {
+      // the offer may still be on its way
+      let q = this.early.get(from);
+      if (!q) {
+        const timer = setTimeout(() => this.early.delete(from), EARLY_MS);
+        (timer as { unref?: () => void }).unref?.();
+        q = { list: [], timer };
+        this.early.set(from, q);
+      }
+      if (q.list.length < EARLY_MAX) q.list.push(c);
+      return;
+    }
     if (!e.remoteSet) {
-      if (e.queue.length < 64) e.queue.push(c);
+      if (e.queue.length < EARLY_MAX) e.queue.push(c);
       return;
     }
     await e.pc.addIceCandidate(c);
+  }
+
+  private async onWant(from: string): Promise<void> {
+    if (!isOfferer(this.d.self(), from) || this.peers.has(from)) return;
+    await this.startOffer(from, this.create(from, false));
+  }
+
+  private dropEarly(peer: string): void {
+    const q = this.early.get(peer);
+    if (q) clearTimeout(q.timer);
+    this.early.delete(peer);
   }
 
   private async flush(e: Entry): Promise<void> {
@@ -173,12 +195,14 @@ export class RtcManager {
     const e: Entry = {
       pc, queue: [], remoteSet: false, ch: null, opened, resolve, reject,
       timer: setTimeout(() => this.fail(peer, e, new Error("local connection timed out")), this.d.timeoutMs ?? OPEN_TIMEOUT_MS),
-      announced: false, remote,
+      announced: false, remote, gotOffer: false, localSent: false, outIce: [],
     };
     this.peers.set(peer, e);
     pc.onicecandidate = (ev) => {
       if (ev.candidate && this.peers.get(peer) === e) {
-        void this.emit(peer, { k: "ice", c: ev.candidate.toJSON ? ev.candidate.toJSON() : ev.candidate });
+        const c = ev.candidate.toJSON ? ev.candidate.toJSON() : ev.candidate;
+        if (e.localSent) void this.emit(peer, { k: "ice", c });
+        else e.outIce.push(c);
       }
     };
     pc.ondatachannel = (ev) => {
@@ -197,7 +221,7 @@ export class RtcManager {
     const opened = (): void => {
       clearTimeout(e.timer);
       e.resolve(ch);
-      if (e.remote && !e.announced) {
+      if (!e.announced) {
         e.announced = true;
         this.onChannel(peer, ch);
       }
@@ -208,10 +232,16 @@ export class RtcManager {
     return ch;
   }
 
-  private async emit(to: string, sig: Signal): Promise<void> {
-    const key = this.d.key();
-    if (!key) return;
-    this.d.send(to, await sealSignal(key, this.d.rid(), this.d.self(), to, sig));
+  // sealing is async, so each peer gets one chain to keep send order = emit order
+  private emit(to: string, sig: Signal): Promise<void> {
+    const run = async (): Promise<void> => {
+      const key = this.d.key();
+      if (!key) return;
+      this.d.send(to, await sealSignal(key, this.d.rid(), this.d.self(), to, sig));
+    };
+    const next = (this.chains.get(to) ?? Promise.resolve()).then(run, run).catch(() => {});
+    this.chains.set(to, next);
+    return next;
   }
 
   // forget the connection (only if it is still the current one) and close it

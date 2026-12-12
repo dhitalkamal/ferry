@@ -130,13 +130,16 @@ test("offerer path sends a sealed offer to the right peer, no ice servers", asyn
   assert.equal(pcs.length, 1);
 });
 
-test("non offerer waits and sends nothing", async () => {
-  const { m, pcs, sent } = await setup("b");
+test("non offerer sends only a sealed want and waits", async () => {
+  const { m, pcs, sent, key } = await setup("b");
   const p = m.channel("a");
   p.catch(() => {});
   await tick();
   assert.equal(pcs.length, 1);
-  assert.equal(sent.length, 0);
+  assert.equal(pcs[0].calls.length, 0);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].to, "a");
+  assert.deepEqual(await openSignal(key, RID, "b", "a", sent[0].data), { k: "want" });
   m.closeAll();
   await assert.rejects(p);
 });
@@ -218,4 +221,140 @@ test("at most MAX_PEERS connections", async () => {
 test("no key means no channel", async () => {
   const m = new RtcManager({ self: () => "a", rid: () => RID, key: () => null, send() {}, makePc: () => new FakePc({}) });
   await assert.rejects(m.channel("b"));
+});
+
+async function until(cond) {
+  for (let i = 0; i < 400 && !cond(); i++) await tick();
+}
+
+// two managers wired together; data channels open once both descriptions are set
+async function pairUp(opts = {}) {
+  const key = await generateRoomKey();
+  const mgrs = {};
+  const pcs = { a: [], b: [] };
+  const sentLog = [];
+  const mk = (self, other) => {
+    mgrs[self] = new RtcManager({
+      self: () => self,
+      rid: () => RID,
+      key: () => key,
+      send: (to, data) => {
+        sentLog.push({ from: self, to, data });
+        setTimeout(() => void mgrs[to].onSignal(self, data), 1);
+      },
+      makePc: () => {
+        const pc = new FakePc({});
+        pc.onSet = () => {
+          if (pc.hasLocal && pc.hasRemote) {
+            const ch = pc.channel ?? new FakeChannel();
+            if (!pc.channel) pc.ondatachannel?.({ channel: ch });
+            ch.open();
+          }
+        };
+        const sl = pc.setLocalDescription.bind(pc);
+        pc.setLocalDescription = async (d) => {
+          await sl(d);
+          pc.hasLocal = true;
+          await opts.onLocal?.(pc);
+          pc.onSet();
+        };
+        const sr = pc.setRemoteDescription.bind(pc);
+        pc.setRemoteDescription = async (d) => {
+          await sr(d);
+          pc.hasRemote = true;
+          pc.onSet();
+        };
+        pcs[self].push(pc);
+        return pc;
+      },
+    });
+  };
+  mk("a", "b");
+  mk("b", "a");
+  const opened = { a: [], b: [] };
+  mgrs.a.onChannel = (p) => opened.a.push(p);
+  mgrs.b.onChannel = (p) => opened.b.push(p);
+  return { mgrs, pcs, opened, sentLog, key };
+}
+
+test("higher id can open a channel: want makes the lower id offer", async () => {
+  const { mgrs, pcs, opened } = await pairUp();
+  const ch = await mgrs.b.channel("a");
+  assert.equal(ch.readyState, "open");
+  assert.equal(pcs.a.length, 1);
+  assert.equal(pcs.b.length, 1);
+  await until(() => opened.a.length && opened.b.length);
+  await tick();
+  assert.deepEqual(opened.b, ["a"]);
+  assert.deepEqual(opened.a, ["b"]);
+  mgrs.a.closeAll();
+  mgrs.b.closeAll();
+});
+
+test("lower id channel() resolves and onChannel fires once on each side", async () => {
+  const { mgrs, opened } = await pairUp();
+  await mgrs.a.channel("b");
+  await until(() => opened.a.length && opened.b.length);
+  await tick();
+  assert.deepEqual(opened.a, ["b"]);
+  assert.deepEqual(opened.b, ["a"]);
+  mgrs.a.closeAll();
+  mgrs.b.closeAll();
+});
+
+test("both call channel() at once: one pc pair, both resolve", async () => {
+  const { mgrs, pcs, opened } = await pairUp();
+  const [x, y] = await Promise.all([mgrs.a.channel("b"), mgrs.b.channel("a")]);
+  assert.equal(x.readyState, "open");
+  assert.equal(y.readyState, "open");
+  await until(() => opened.a.length && opened.b.length);
+  await tick();
+  assert.equal(pcs.a.length, 1);
+  assert.equal(pcs.b.length, 1);
+  assert.deepEqual(opened.a, ["b"]);
+  assert.deepEqual(opened.b, ["a"]);
+  mgrs.a.closeAll();
+  mgrs.b.closeAll();
+});
+
+test("a want for an existing entry is ignored", async () => {
+  const { key, sent, pcs, m } = await setup("a");
+  m.channel("b").catch(() => {});
+  await tick();
+  const before = sent.length;
+  await m.onSignal("b", await sealSignal(key, RID, "b", "a", { k: "want" }));
+  await tick();
+  assert.equal(pcs.length, 1);
+  assert.equal(sent.length, before);
+  m.closeAll();
+});
+
+test("an ice raised while the offer is made is sent after the offer", async () => {
+  const { key, sent, m } = await setup("a", { timeoutMs: 100 });
+  const origMake = m.d.makePc;
+  m.d.makePc = (cfg) => {
+    const pc = origMake(cfg);
+    const sl = pc.setLocalDescription.bind(pc);
+    pc.setLocalDescription = async (d) => {
+      pc.onicecandidate?.({ candidate: { toJSON: () => ({ candidate: "c1" }) } });
+      await sl(d);
+    };
+    return pc;
+  };
+  const p = m.channel("b").catch(() => {});
+  await tick();
+  await tick();
+  const kinds = [];
+  for (const s of sent) kinds.push((await openSignal(key, RID, "a", "b", s.data)).k);
+  assert.deepEqual(kinds, ["offer", "ice"]);
+  m.closeAll();
+  await p;
+});
+
+test("ice that arrives before its offer is kept and applied", async () => {
+  const { key, pcs, m } = await setup("b");
+  await m.onSignal("a", await sealSignal(key, RID, "a", "b", { k: "ice", c: { candidate: "early" } }));
+  await m.onSignal("a", await sealSignal(key, RID, "a", "b", { k: "offer", sdp: "o" }));
+  assert.ok(pcs[0].calls.some((c) => c[0] === "ice" && c[1] === "early"));
+  m.closeAll();
 });

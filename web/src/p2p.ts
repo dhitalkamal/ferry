@@ -3,7 +3,7 @@
 
 import { MAX_FILE_BYTES, chunkCount, plainRange, sealChunk } from "./chunks.js";
 import type { FileMeta } from "./crypto.js";
-import { MAX_PAYLOAD, encodeFrame, messageData, parseControl } from "./p2pframe.js";
+import { MAX_PAYLOAD, WINDOW, encodeFrame, messageData, parseControl } from "./p2pframe.js";
 import type { ChannelLike, Control } from "./p2pframe.js";
 
 export { pull } from "./p2ppull.js";
@@ -26,6 +26,7 @@ export interface ServeOpts {
 
 interface Transfer {
   cancelled: boolean;
+  acked: number; // highest chunk the receiver has taken, -1 for none
   wake: (() => void) | null;
   done: Promise<void>;
 }
@@ -62,12 +63,26 @@ export function serve(ch: ChannelLike, lookup: (fid: string) => ShareEntry | und
     }
   };
 
+  // keep at most WINDOW chunks un-acked so a slow receiver cannot be flooded
+  const waitAck = async (t: Transfer, i: number) => {
+    while (!t.cancelled && open() && i - WINDOW > t.acked) {
+      await new Promise<void>((resolve) => {
+        t.wake = () => {
+          t.wake = null;
+          resolve();
+        };
+      });
+    }
+  };
+
   const run = async (fid: string, entry: ShareEntry, t: Transfer) => {
     const size = entry.file.size;
     if (size > MAX_FILE_BYTES) return sendCtl({ t: "err", fid, msg: "file is larger than 10 GiB" });
     const count = size === 0 ? 0 : chunkCount(size);
     sendCtl({ t: "start", fid, size, enc: entry.encrypt });
     for (let i = 0; i < count; i++) {
+      await waitAck(t, i);
+      if (t.cancelled || !open()) return;
       const { start, end } = plainRange(size, i);
       let data = new Uint8Array(await entry.file.slice(start, end).arrayBuffer());
       if (entry.encrypt) data = await sealChunk(o.key, o.rid, fid, i, chunkCount(size), data);
@@ -84,7 +99,7 @@ export function serve(ch: ChannelLike, lookup: (fid: string) => ShareEntry | und
   };
 
   const start = (fid: string, prev: Transfer | undefined) => {
-    const t: Transfer = { cancelled: false, wake: null, done: Promise.resolve() };
+    const t: Transfer = { cancelled: false, acked: -1, wake: null, done: Promise.resolve() };
     active.set(fid, t);
     t.done = (async () => {
       await prev?.done; // a cancelled run may still be winding down
@@ -107,6 +122,11 @@ export function serve(ch: ChannelLike, lookup: (fid: string) => ShareEntry | und
     const cur = active.get(c.fid);
     if (c.t === "cancel") {
       if (cur) cancelTransfer(cur);
+    } else if (c.t === "ack") {
+      if (cur && c.chunk > cur.acked) {
+        cur.acked = c.chunk;
+        cur.wake?.();
+      }
     } else if (c.t === "get") {
       if (cur && !cur.cancelled) return; // duplicate get for a running transfer
       start(c.fid, cur);

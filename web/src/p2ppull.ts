@@ -3,7 +3,7 @@
 
 import { CHUNK_OVERHEAD, MAX_FILE_BYTES, chunkCount, openChunk, plainRange } from "./chunks.js";
 import { DownloadCancelled, MSG_CORRUPT, MSG_DECRYPT } from "./downloader.js";
-import { FID_RE, MAX_PAYLOAD, decodeFrame, messageData, parseControl } from "./p2pframe.js";
+import { FID_RE, MAX_PAYLOAD, WINDOW, decodeFrame, messageData, parseControl } from "./p2pframe.js";
 import type { ChannelLike } from "./p2pframe.js";
 import { UserError } from "./races.js";
 
@@ -42,7 +42,11 @@ export function pull(ch: ChannelLike, o: PullOpts): ReadableStream<Uint8Array<Ar
   let frame = 0; // next frame index inside it
   let parts: Uint8Array<ArrayBuffer>[] = [];
   let partLen = 0;
-  let received = 0; // plaintext bytes enqueued
+  let received = 0; // plaintext bytes opened
+  const ready: Uint8Array<ArrayBuffer>[] = []; // opened, not yet handed to the stream
+  let handed = 0; // chunks handed to the stream, and acked
+  let wanted = false; // the consumer asked for more
+  let ended = false;
   let queue: Promise<void> = Promise.resolve(); // chunks open in order
   const samples: { t: number; n: number }[] = [];
 
@@ -92,16 +96,33 @@ export function pull(ch: ChannelLike, o: PullOpts): ReadableStream<Uint8Array<Ar
       }
       if (finished) return;
       received += plain.length;
-      ctrl.enqueue(plain);
+      ready.push(plain);
       report(0);
+      handOut();
     });
+  };
+
+  // one chunk per consumer pull; the ack is what lets the sender go on
+  const handOut = () => {
+    if (finished) return;
+    if (wanted && ready.length > 0) {
+      wanted = false;
+      ctrl.enqueue(ready.shift() as Uint8Array<ArrayBuffer>);
+      if (ch.readyState === "open") ch.send(JSON.stringify({ t: "ack", fid, chunk: handed }));
+      handed++;
+    }
+    if (ended && ready.length === 0) {
+      finished = true;
+      detach();
+      ctrl.close();
+    }
   };
 
   const onFrame = (data: ArrayBuffer | ArrayBufferView) => {
     const f = decodeFrame(data);
     if (!f) return fail(new UserError(MSG_CORRUPT));
     if (f.fid !== fid) return; // another pull on this channel
-    if (!started || chunk >= count || f.chunk !== chunk || f.index !== frame || f.payload.length > MAX_PAYLOAD) {
+    if (!started || chunk >= count || f.chunk >= handed + WINDOW || f.chunk !== chunk || f.index !== frame || f.payload.length > MAX_PAYLOAD) {
       return fail(new UserError(MSG_CORRUPT));
     }
     const want = plainLen(chunk) + (o.enc ? CHUNK_OVERHEAD : 0);
@@ -140,9 +161,8 @@ export function pull(ch: ChannelLike, o: PullOpts): ReadableStream<Uint8Array<Ar
       queue = queue.then(() => {
         if (finished) return;
         if (received !== size) return fail(new UserError(MSG_CORRUPT));
-        finished = true;
-        detach();
-        ctrl.close();
+        ended = true;
+        handOut();
       });
     } else if (c.t === "err") {
       fail(new UserError(c.msg ? `the sending device could not send the file: ${c.msg}` : MSG_CORRUPT));
@@ -158,6 +178,10 @@ export function pull(ch: ChannelLike, o: PullOpts): ReadableStream<Uint8Array<Ar
   }
 
   return new ReadableStream<Uint8Array<ArrayBuffer>>({
+    pull() {
+      wanted = true;
+      handOut();
+    },
     start(c) {
       ctrl = c;
       if (o.signal?.aborted) return fail(new DownloadCancelled());
@@ -169,10 +193,11 @@ export function pull(ch: ChannelLike, o: PullOpts): ReadableStream<Uint8Array<Ar
       ch.send(JSON.stringify({ t: "get", fid }));
     },
     cancel() {
+      ready.length = 0;
       if (finished) return;
       finished = true;
       sendCancel();
       detach();
     },
-  });
+  }, new CountQueuingStrategy({ highWaterMark: 1 }));
 }

@@ -4,7 +4,7 @@ import { CHUNK_SIZE } from "../static/js/chunks.js";
 import { generateRoomKey } from "../static/js/crypto.js";
 import { DownloadCancelled } from "../static/js/downloader.js";
 import { HIGH_WATER, LOW_WATER, pull, serve } from "../static/js/p2p.js";
-import { HEADER_LEN, MAX_PAYLOAD, decodeFrame, encodeFrame } from "../static/js/p2pframe.js";
+import { HEADER_LEN, MAX_PAYLOAD, WINDOW, decodeFrame, encodeFrame, parseControl } from "../static/js/p2pframe.js";
 
 const RID = "AAAAAAAAAAAAAAAAAAAAAA";
 const FID = "ffffffffffffffffffffff";
@@ -301,4 +301,44 @@ test("two files are served on one channel", async () => {
   assert.equal(Buffer.compare(ra, a), 0);
   assert.equal(Buffer.compare(rb, b), 0);
   stop();
+});
+
+test("ack control parses only for a safe non-negative chunk", () => {
+  const ok = parseControl(JSON.stringify({ t: "ack", fid: FID, chunk: 3 }));
+  assert.deepEqual(ok, { t: "ack", fid: FID, chunk: 3 });
+  for (const chunk of [-1, 1.5, "1", null, 2 ** 60]) {
+    assert.equal(parseControl(JSON.stringify({ t: "ack", fid: FID, chunk })), null);
+  }
+});
+
+test("pull without reading stops after WINDOW + 1 chunks, reading finishes it", async () => {
+  const bytes = plainBytes(6 * CHUNK_SIZE + 5);
+  const { pair, stop, opts } = await setup(bytes, false);
+  const stream = pull(pair.a, opts);
+  await new Promise((r) => setTimeout(r, 1500));
+  const lastFrames = pair.log.filter((l) => l.kind === "frame" && l.from === "b").length;
+  const perChunk = Math.ceil(CHUNK_SIZE / MAX_PAYLOAD);
+  assert.ok(lastFrames <= (WINDOW + 1) * perChunk, `sent ${lastFrames} frames`);
+  assert.equal(pair.log.filter((l) => l.kind === "ack").length, 1);
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(pair.log.filter((l) => l.kind === "frame").length, lastFrames, "sender kept going");
+  const out = await collect(stream);
+  assert.equal(Buffer.compare(out, bytes), 0);
+  assert.ok(pair.log.filter((l) => l.kind === "ack").length >= 6);
+  stop();
+});
+
+test("receiver refuses a chunk beyond the window", async () => {
+  const key = await generateRoomKey();
+  const pair = channelPair();
+  const size = 5 * CHUNK_SIZE;
+  const stream = pull(pair.a, { key, rid: RID, fid: FID, size, enc: false });
+  const r = stream.getReader();
+  const p = r.read().catch((e) => e);
+  pair.b.send(JSON.stringify({ t: "start", fid: FID, size, enc: false }));
+  await new Promise((r2) => setTimeout(r2, 20));
+  pair.b.send(encodeFrame({ fid: FID, chunk: WINDOW, index: 0, last: false, payload: new Uint8Array(10) }));
+  const err = await p;
+  assert.ok(err instanceof Error);
+  assert.equal(err.message, MSG_CORRUPT);
 });

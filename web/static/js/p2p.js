@@ -1,7 +1,7 @@
 // Sender side of a transfer over a data channel, plus the public entry points.
 // The receiver pulls: it sends get, we answer start, frames, end.
 import { MAX_FILE_BYTES, chunkCount, plainRange, sealChunk } from "./chunks.js";
-import { MAX_PAYLOAD, encodeFrame, messageData, parseControl } from "./p2pframe.js";
+import { MAX_PAYLOAD, WINDOW, encodeFrame, messageData, parseControl } from "./p2pframe.js";
 export { pull } from "./p2ppull.js";
 export const HIGH_WATER = 4 * 1024 * 1024;
 export const LOW_WATER = 1024 * 1024;
@@ -35,6 +35,17 @@ export function serve(ch, lookup, o) {
             });
         }
     };
+    // keep at most WINDOW chunks un-acked so a slow receiver cannot be flooded
+    const waitAck = async (t, i) => {
+        while (!t.cancelled && open() && i - WINDOW > t.acked) {
+            await new Promise((resolve) => {
+                t.wake = () => {
+                    t.wake = null;
+                    resolve();
+                };
+            });
+        }
+    };
     const run = async (fid, entry, t) => {
         const size = entry.file.size;
         if (size > MAX_FILE_BYTES)
@@ -42,6 +53,9 @@ export function serve(ch, lookup, o) {
         const count = size === 0 ? 0 : chunkCount(size);
         sendCtl({ t: "start", fid, size, enc: entry.encrypt });
         for (let i = 0; i < count; i++) {
+            await waitAck(t, i);
+            if (t.cancelled || !open())
+                return;
             const { start, end } = plainRange(size, i);
             let data = new Uint8Array(await entry.file.slice(start, end).arrayBuffer());
             if (entry.encrypt)
@@ -61,7 +75,7 @@ export function serve(ch, lookup, o) {
             sendCtl({ t: "end", fid });
     };
     const start = (fid, prev) => {
-        const t = { cancelled: false, wake: null, done: Promise.resolve() };
+        const t = { cancelled: false, acked: -1, wake: null, done: Promise.resolve() };
         active.set(fid, t);
         t.done = (async () => {
             await prev?.done; // a cancelled run may still be winding down
@@ -90,6 +104,12 @@ export function serve(ch, lookup, o) {
         if (c.t === "cancel") {
             if (cur)
                 cancelTransfer(cur);
+        }
+        else if (c.t === "ack") {
+            if (cur && c.chunk > cur.acked) {
+                cur.acked = c.chunk;
+                cur.wake?.();
+            }
         }
         else if (c.t === "get") {
             if (cur && !cur.cancelled)
