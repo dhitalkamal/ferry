@@ -6,6 +6,10 @@ import { DownloadCancelled } from "../static/js/downloader.js";
 import {
   ENC_KEY,
   LOCAL_KEY,
+  LocalUnreachable,
+  Paced,
+  UploadGate,
+  mergeRemote,
   MAX_ANNOUNCE,
   MAX_HELD,
   addCapped,
@@ -28,6 +32,7 @@ import { openSignal, sealSignal } from "../static/js/rtcsignal.js";
 
 const RID = "AAAAAAAAAAAAAAAAAAAAAA";
 const FID = "ffffffffffffffffffffff";
+const FROM = "c1";
 const ann = (o = {}) => ({ fid: FID, name: "a.txt", type: "text/plain", size: 12, enc: true, ts: 5, ...o });
 const store = (init = {}) => {
   const m = new Map(Object.entries(init));
@@ -80,27 +85,27 @@ test("settings: a store that throws reads as on and does not throw on write", ()
 
 test("announce: seal and open round trip", async () => {
   const key = await generateRoomKey();
-  const data = await sealAnnounce(key, RID, ann({ enc: false }));
+  const data = await sealAnnounce(key, RID, FROM, ann({ enc: false }));
   assert.ok(data.length <= MAX_ANNOUNCE);
-  assert.deepEqual(await openAnnounce(key, RID, data), ann({ enc: false }));
+  assert.deepEqual(await openAnnounce(key, RID, FROM, data), ann({ enc: false }));
 });
 
 test("announce: tamper, wrong key, wrong room and wrong purpose are dropped", async () => {
   const key = await generateRoomKey();
-  const data = await sealAnnounce(key, RID, ann());
+  const data = await sealAnnounce(key, RID, FROM, ann());
   const flipped = data.slice(0, 20) + (data[20] === "A" ? "B" : "A") + data.slice(21);
-  assert.equal(await openAnnounce(key, RID, flipped), null);
-  assert.equal(await openAnnounce(await generateRoomKey(), RID, data), null);
-  assert.equal(await openAnnounce(key, "BBBBBBBBBBBBBBBBBBBBBB", data), null);
-  assert.equal(await openAnnounce(key, RID, "not base64!"), null);
-  const gone = await sealGone(key, RID, FID);
-  assert.equal(await openAnnounce(key, RID, gone), null);
+  assert.equal(await openAnnounce(key, RID, FROM, flipped), null);
+  assert.equal(await openAnnounce(await generateRoomKey(), RID, FROM, data), null);
+  assert.equal(await openAnnounce(key, "BBBBBBBBBBBBBBBBBBBBBB", FROM, data), null);
+  assert.equal(await openAnnounce(key, RID, FROM, "not base64!"), null);
+  const gone = await sealGone(key, RID, FROM, FID);
+  assert.equal(await openAnnounce(key, RID, FROM, gone), null);
 });
 
 test("announce: bad shapes are dropped", async () => {
   const key = await generateRoomKey();
   const seal = async (v) =>
-    b64uEncode(await encryptBytes(key, announceAad(RID), new TextEncoder().encode(JSON.stringify(v))));
+    b64uEncode(await encryptBytes(key, announceAad(RID, FROM), new TextEncoder().encode(JSON.stringify(v))));
   const bad = [
     ann({ fid: "short" }),
     ann({ fid: "ffffffffffffffffffffff!" }),
@@ -114,24 +119,24 @@ test("announce: bad shapes are dropped", async () => {
     null,
     [],
   ];
-  for (const v of bad) assert.equal(await openAnnounce(key, RID, await seal(v)), null, JSON.stringify(v));
-  assert.deepEqual(await openAnnounce(key, RID, await seal(ann({ size: 10 * 1024 ** 3 }))), ann({ size: 10 * 1024 ** 3 }));
+  for (const v of bad) assert.equal(await openAnnounce(key, RID, FROM, await seal(v)), null, JSON.stringify(v));
+  assert.deepEqual(await openAnnounce(key, RID, FROM, await seal(ann({ size: 10 * 1024 ** 3 }))), ann({ size: 10 * 1024 ** 3 }));
 });
 
 test("announce: over 4 KiB is refused on seal and on open", async () => {
   const key = await generateRoomKey();
-  await assert.rejects(sealAnnounce(key, RID, ann({ name: "x".repeat(5000) })));
-  const big = b64uEncode(await encryptBytes(key, announceAad(RID), new TextEncoder().encode(JSON.stringify(ann({ name: "x".repeat(5000) })))));
-  assert.equal(await openAnnounce(key, RID, big), null);
+  await assert.rejects(sealAnnounce(key, RID, FROM, ann({ name: "x".repeat(5000) })));
+  const big = b64uEncode(await encryptBytes(key, announceAad(RID, FROM), new TextEncoder().encode(JSON.stringify(ann({ name: "x".repeat(5000) })))));
+  assert.equal(await openAnnounce(key, RID, FROM, big), null);
 });
 
 test("gone: round trip, tamper and bad fid", async () => {
   const key = await generateRoomKey();
-  const data = await sealGone(key, RID, FID);
-  assert.equal(await openGone(key, RID, data), FID);
-  assert.equal(await openGone(key, "BBBBBBBBBBBBBBBBBBBBBB", data), null);
-  assert.equal(await openGone(key, RID, await sealGone(key, RID, "nope")), null);
-  assert.equal(await openGone(await generateRoomKey(), RID, data), null);
+  const data = await sealGone(key, RID, FROM, FID);
+  assert.equal(await openGone(key, RID, FROM, data), FID);
+  assert.equal(await openGone(key, "BBBBBBBBBBBBBBBBBBBBBB", FROM, data), null);
+  assert.equal(await openGone(key, RID, FROM, await sealGone(key, RID, FROM, "nope")), null);
+  assert.equal(await openGone(await generateRoomKey(), RID, FROM, data), null);
 });
 
 test("held cap: 50 files, the 51st is refused, a known fid is replaced", () => {
@@ -155,9 +160,11 @@ test("dropSender removes only that sender's entries", () => {
 });
 
 test("shouldFallback: unreachable falls back; cancel, user errors and others do not", () => {
-  assert.equal(shouldFallback(new Error("the sending device went away")), true);
-  assert.equal(shouldFallback(new Error("local connection timed out")), true);
-  assert.equal(shouldFallback(new Error("peer left")), true);
+  assert.equal(shouldFallback(new LocalUnreachable("the sending device went away")), true);
+  assert.equal(shouldFallback(new LocalUnreachable("local connection timed out")), true);
+  assert.equal(shouldFallback(new Error("the sending device went away")), false);
+  assert.equal(shouldFallback(new Error("disk full")), false);
+  assert.equal(shouldFallback(new DOMException("quota", "QuotaExceededError")), false);
   assert.equal(shouldFallback(new DownloadCancelled()), false);
   assert.equal(shouldFallback(new UserError("could not decrypt: the file was changed or the key is wrong")), false);
   assert.equal(shouldFallback(new UserError("file is corrupt or incomplete")), false);
@@ -274,4 +281,118 @@ test("saveDownload: a source replaces the server stream (Blob path)", async () =
   assert.equal(await blob.text(), "hi!");
   delete g.window;
   delete g.document;
+});
+
+test("announce and gone: bound to the sender id, old AAD does not open", async () => {
+  const key = await generateRoomKey();
+  const a = await sealAnnounce(key, RID, "c1", ann());
+  assert.deepEqual(await openAnnounce(key, RID, "c1", a), ann());
+  assert.equal(await openAnnounce(key, RID, "c2", a), null);
+  const g = await sealGone(key, RID, "c1", FID);
+  assert.equal(await openGone(key, RID, "c1", g), FID);
+  assert.equal(await openGone(key, RID, "c2", g), null);
+  const te = new TextEncoder();
+  const oldA = b64uEncode(await encryptBytes(key, `${RID}:local-file`, te.encode(JSON.stringify(ann()))));
+  const oldG = b64uEncode(await encryptBytes(key, `${RID}:local-gone`, te.encode(FID)));
+  assert.equal(await openAnnounce(key, RID, "c1", oldA), null);
+  assert.equal(await openGone(key, RID, "c1", oldG), null);
+  assert.equal(announceAad(RID, "c1"), `${RID}:local-file:c1`);
+});
+
+test("mergeRemote: a known fid is updated in place, so a running download keeps its entry", () => {
+  const m = new Map();
+  const r = { from: "x", a: ann({ ts: 1 }) };
+  assert.equal(mergeRemote(m, "x", r.a, false, 5, () => r), "added");
+  r.dl = { running: true };
+  const again = ann({ ts: 2, name: "b.txt" });
+  assert.equal(mergeRemote(m, "x", again, false, 5, () => ({ from: "x", a: again })), "updated");
+  assert.equal(m.get(FID), r);
+  assert.equal(r.a, again);
+  assert.deepEqual(r.dl, { running: true });
+});
+
+test("mergeRemote: another sender, a held fid and a full list are ignored", () => {
+  const m = new Map();
+  const r = { from: "x", a: ann() };
+  mergeRemote(m, "x", r.a, false, 1, () => r);
+  assert.equal(mergeRemote(m, "y", ann({ ts: 9 }), false, 1, () => ({ from: "y", a: ann() })), "ignored");
+  assert.equal(r.a.ts, 5);
+  assert.equal(mergeRemote(new Map(), "x", ann(), true, 5, () => r), "ignored");
+  const other = ann({ fid: "gggggggggggggggggggggg" });
+  assert.equal(mergeRemote(m, "x", other, false, 1, () => ({ from: "x", a: other })), "ignored");
+});
+
+function fakeClock() {
+  const c = { t: 0, timers: [] };
+  c.now = () => c.t;
+  c.later = (fn, ms) => {
+    const h = { at: c.t + ms, fn };
+    c.timers.push(h);
+    return h;
+  };
+  c.cancel = (h) => {
+    c.timers = c.timers.filter((x) => x !== h);
+  };
+  c.advance = (ms) => {
+    const end = c.t + ms;
+    for (;;) {
+      c.timers.sort((a, b) => a.at - b.at);
+      const next = c.timers[0];
+      if (!next || next.at > end) break;
+      c.timers.shift();
+      c.t = next.at;
+      next.fn();
+    }
+    c.t = end;
+  };
+  return c;
+}
+
+test("Paced: 50 jobs run at most 10 per second", () => {
+  const c = fakeClock();
+  const p = new Paced(c, 10);
+  const at = [];
+  for (let i = 0; i < 50; i++) p.push(`f${i}`, () => at.push(c.t));
+  c.advance(10000);
+  assert.equal(at.length, 50);
+  for (let i = 0; i < at.length; i++) {
+    const inWindow = at.filter((t) => t >= at[i] && t < at[i] + 1000).length;
+    assert.ok(inWindow <= 10, `window at ${at[i]} has ${inWindow}`);
+  }
+  assert.equal(at[0], 0);
+  assert.ok(at[49] >= 4900);
+});
+
+test("Paced: a newer job for the same key replaces the waiting one; clear drops all", () => {
+  const c = fakeClock();
+  const p = new Paced(c, 10);
+  const ran = [];
+  p.push("a", () => ran.push("a1"));
+  p.push("b", () => ran.push("b1"));
+  p.push("b", () => ran.push("b2"));
+  c.advance(1000);
+  assert.deepEqual(ran, ["a1", "b2"]);
+  p.push("x", () => ran.push("x"));
+  p.push("y", () => ran.push("y"));
+  p.clear();
+  c.advance(1000);
+  assert.deepEqual(ran, ["a1", "b2", "x"]);
+});
+
+test("UploadGate: unknown peer ignored, a peer after get or failed attempt honored, expiry ignored", () => {
+  const g = new UploadGate(1000);
+  assert.equal(g.allow("p", FID, 0), false);
+  g.noteGet("p", FID, 100);
+  assert.equal(g.allow("p", FID, 600), true);
+  assert.equal(g.allow("p", "gggggggggggggggggggggg", 600), false);
+  assert.equal(g.allow("q", FID, 600), false);
+  assert.equal(g.allow("p", FID, 1200), false);
+  g.noteFailed("q", 2000);
+  assert.equal(g.allow("q", FID, 2500), true);
+  assert.equal(g.allow("q", "gggggggggggggggggggggg", 2500), true);
+  assert.equal(g.allow("r", FID, 2500), false);
+  assert.equal(g.allow("q", FID, 3500), false);
+  g.noteGet("p", FID, 4000);
+  g.clear();
+  assert.equal(g.allow("p", FID, 4001), false);
 });

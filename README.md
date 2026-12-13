@@ -133,7 +133,7 @@ When a file still goes through the server (encrypted, kept 24 hours):
 - No other device is in the room when you drop the file, or the device has no key yet.
 - The device already shares 50 files locally.
 - You press "Upload to server" on a local file.
-- A direct download could not connect, for example the two devices are on different networks or a firewall blocks the link. The receiver then asks the sender to upload the file, and the sender does so by itself while its page is open. A cancel, a decrypt error or a refusal by the sender does not trigger this.
+- A direct download could not connect, for example the two devices are on different networks or a firewall blocks the link. The receiver then asks the sender to upload the file, and the sender does so by itself while its page is open, but only if that device really tried: it asked for the file over a direct channel in the last 2 minutes, or its connection attempt failed or timed out in that time. Any other request is ignored. A cancel, a decrypt error, a refusal by the sender, or a disk or quota error on the receiver does not trigger this.
 
 Security with local transfers:
 

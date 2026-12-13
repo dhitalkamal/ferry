@@ -21,6 +21,7 @@ export interface ShareEntry {
 export interface ServeOpts {
   key: CryptoKey;
   rid: string;
+  onGet?: (fid: string) => void; // a peer asked for this file
   frameSize?: number; // test seam; never above MAX_PAYLOAD
 }
 
@@ -75,11 +76,11 @@ export function serve(ch: ChannelLike, lookup: (fid: string) => ShareEntry | und
     }
   };
 
-  const run = async (fid: string, entry: ShareEntry, t: Transfer) => {
+  const run = async (fid: string, entry: ShareEntry, t: Transfer, n?: string) => {
     const size = entry.file.size;
     if (size > MAX_FILE_BYTES) return sendCtl({ t: "err", fid, msg: "file is larger than 10 GiB" });
     const count = size === 0 ? 0 : chunkCount(size);
-    sendCtl({ t: "start", fid, size, enc: entry.encrypt });
+    sendCtl({ t: "start", fid, size, enc: entry.encrypt, n });
     for (let i = 0; i < count; i++) {
       await waitAck(t, i);
       if (t.cancelled || !open()) return;
@@ -98,7 +99,7 @@ export function serve(ch: ChannelLike, lookup: (fid: string) => ShareEntry | und
     if (!t.cancelled) sendCtl({ t: "end", fid });
   };
 
-  const start = (fid: string, prev: Transfer | undefined) => {
+  const start = (fid: string, prev: Transfer | undefined, n?: string) => {
     const t: Transfer = { cancelled: false, acked: -1, wake: null, done: Promise.resolve() };
     active.set(fid, t);
     t.done = (async () => {
@@ -107,7 +108,7 @@ export function serve(ch: ChannelLike, lookup: (fid: string) => ShareEntry | und
       const entry = lookup(fid);
       if (!entry) return sendCtl({ t: "err", fid, msg: "this file is not shared any more" });
       try {
-        await run(fid, entry, t);
+        await run(fid, entry, t, n);
       } catch {
         if (!t.cancelled) sendCtl({ t: "err", fid, msg: "could not read the file" });
       }
@@ -128,8 +129,10 @@ export function serve(ch: ChannelLike, lookup: (fid: string) => ShareEntry | und
         cur.wake?.();
       }
     } else if (c.t === "get") {
-      if (cur && !cur.cancelled) return; // duplicate get for a running transfer
-      start(c.fid, cur);
+      // a get for a running transfer is a retry: the old one stops first
+      if (cur) cancelTransfer(cur);
+      o.onGet?.(c.fid);
+      start(c.fid, cur, c.n);
     }
   };
   const onClose = () => stop();

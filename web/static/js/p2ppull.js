@@ -4,6 +4,7 @@ import { CHUNK_OVERHEAD, MAX_FILE_BYTES, chunkCount, openChunk, plainRange } fro
 import { DownloadCancelled, MSG_CORRUPT, MSG_DECRYPT } from "./downloader.js";
 import { FID_RE, MAX_PAYLOAD, WINDOW, decodeFrame, messageData, parseControl } from "./p2pframe.js";
 import { UserError } from "./races.js";
+import { LocalUnreachable } from "./unreachable.js";
 const MSG_GONE = "the sending device went away";
 const SPEED_WINDOW_MS = 5000;
 export function pull(ch, o) {
@@ -15,6 +16,8 @@ export function pull(ch, o) {
     const now = o.now ?? Date.now;
     const count = size === 0 ? 0 : chunkCount(size);
     ch.binaryType = "arraybuffer";
+    const nonce = Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => b.toString(16).padStart(2, "0")).join("");
+    let asked = false; // our get is on the wire
     let started = false;
     let finished = false;
     let ctrl;
@@ -47,21 +50,25 @@ export function pull(ch, o) {
         ch.removeEventListener("close", onClose);
         o.signal?.removeEventListener("abort", onAbort);
     };
-    const fail = (err) => {
+    const sendCancel = () => {
+        if (ch.readyState === "open")
+            ch.send(JSON.stringify({ t: "cancel", fid }));
+    };
+    // every failure stops the sender too, or its leftover frames would reach a
+    // retry on this channel; only a closed channel has nobody left to tell
+    const fail = (err, cancel = true) => {
         if (finished)
             return;
         finished = true;
         detach();
+        if (cancel && asked)
+            sendCancel();
         try {
             ctrl.error(err);
         }
         catch {
             // stream already closed by the consumer
         }
-    };
-    const sendCancel = () => {
-        if (ch.readyState === "open")
-            ch.send(JSON.stringify({ t: "cancel", fid }));
     };
     const finishChunk = (i, sealed) => {
         queue = queue.then(async () => {
@@ -107,7 +114,9 @@ export function pull(ch, o) {
             return fail(new UserError(MSG_CORRUPT));
         if (f.fid !== fid)
             return; // another pull on this channel
-        if (!started || chunk >= count || f.chunk >= handed + WINDOW || f.chunk !== chunk || f.index !== frame || f.payload.length > MAX_PAYLOAD) {
+        if (!started)
+            return; // left over from an earlier pull of this fid
+        if (chunk >= count || f.chunk >= handed + WINDOW || f.chunk !== chunk || f.index !== frame || f.payload.length > MAX_PAYLOAD) {
             return fail(new UserError(MSG_CORRUPT));
         }
         const want = plainLen(chunk) + (o.enc ? CHUNK_OVERHEAD : 0);
@@ -142,12 +151,16 @@ export function pull(ch, o) {
         if (!c || c.fid !== fid)
             return;
         if (c.t === "start") {
+            if (c.n !== undefined && c.n !== nonce)
+                return; // the start of an earlier pull
             if (started || c.enc !== o.enc || c.size !== size)
                 return fail(new UserError(MSG_CORRUPT));
             started = true;
         }
         else if (c.t === "end") {
-            if (!started || chunk !== count || partLen !== 0)
+            if (!started)
+                return; // the end of an earlier pull of this fid
+            if (chunk !== count || partLen !== 0)
                 return fail(new UserError(MSG_CORRUPT));
             queue = queue.then(() => {
                 if (finished)
@@ -163,12 +176,9 @@ export function pull(ch, o) {
         }
     }
     function onClose() {
-        fail(new Error(MSG_GONE));
+        fail(new LocalUnreachable(MSG_GONE), false);
     }
     function onAbort() {
-        if (finished)
-            return;
-        sendCancel();
         fail(new DownloadCancelled());
     }
     return new ReadableStream({
@@ -181,12 +191,13 @@ export function pull(ch, o) {
             if (o.signal?.aborted)
                 return fail(new DownloadCancelled());
             if (ch.readyState !== "open")
-                return fail(new Error(MSG_GONE));
+                return fail(new LocalUnreachable(MSG_GONE), false);
             ch.addEventListener("message", onMessage);
             ch.addEventListener("close", onClose);
             o.signal?.addEventListener("abort", onAbort);
             report(0);
-            ch.send(JSON.stringify({ t: "get", fid }));
+            ch.send(JSON.stringify({ t: "get", fid, n: nonce }));
+            asked = true;
         },
         cancel() {
             ready.length = 0;

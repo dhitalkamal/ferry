@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { RtcManager, isOfferer, openSignal, sealSignal, MAX_PEERS } from "../static/js/rtc.js";
+import { LocalUnreachable } from "../static/js/unreachable.js";
 import { generateRoomKey } from "../static/js/crypto.js";
 
 const RID = "AAAAAAAAAAAAAAAAAAAAAA";
@@ -372,4 +373,77 @@ test("an upload signal reaches onUpload; signal() seals one for the peer", async
   assert.equal(sent[0].to, "b");
   assert.deepEqual(await openSignal(key, RID, "a", "b", sent[0].data), { k: "upload", fid });
   assert.equal(pcs.length, 0);
+});
+
+test("drop of an open connection calls onGone once with its channel", async () => {
+  const { m, pcs } = await setup("a");
+  const gone = [];
+  m.onGone = (peer, ch) => gone.push([peer, ch]);
+  const p = m.channel("b");
+  await tick();
+  pcs[0].channel.open();
+  const ch = await p;
+  m.drop("b");
+  m.drop("b");
+  pcs[0].onconnectionstatechange?.();
+  assert.deepEqual(gone, [["b", ch]]);
+});
+
+test("onGone is not called for a connection that never opened", async () => {
+  const { m } = await setup("a");
+  const gone = [];
+  m.onGone = (peer) => gone.push(peer);
+  const p = m.channel("b");
+  p.catch(() => {});
+  await tick();
+  m.closeAll();
+  assert.deepEqual(gone, []);
+});
+
+test("every connection failure is a LocalUnreachable", async () => {
+  const { m } = await setup("a", { timeoutMs: 20 });
+  await assert.rejects(m.channel("b"), (e) => e instanceof LocalUnreachable && e.message === "local connection timed out");
+  const full = await setup("a");
+  const ps = [];
+  for (let i = 0; i < MAX_PEERS; i++) {
+    const p = full.m.channel("p" + i);
+    p.catch(() => {});
+    ps.push(p);
+  }
+  await assert.rejects(full.m.channel("extra"), (e) => e instanceof LocalUnreachable);
+  full.m.drop("p0");
+  await assert.rejects(ps[0], (e) => e instanceof LocalUnreachable);
+  full.m.closeAll();
+  const bad = await setup("a", {
+    makePc: () => {
+      throw new Error("RTCPeerConnection is not available");
+    },
+  });
+  await assert.rejects(bad.m.channel("b"), (e) => e instanceof LocalUnreachable);
+});
+
+test("a connection the peer started that times out or fails is reported; a drop is not", async () => {
+  const { key, m, pcs } = await setup("z", { timeoutMs: 100 });
+  const failed = [];
+  m.onAttemptFailed = (peer) => failed.push(peer);
+  await m.onSignal("a", await sealSignal(key, RID, "a", "z", { k: "offer", sdp: "o" }));
+  await new Promise((r) => setTimeout(r, 150));
+  assert.deepEqual(failed, ["a"]);
+  assert.equal(pcs[0].closed, true);
+  await m.onSignal("c", await sealSignal(key, RID, "c", "z", { k: "offer", sdp: "o" }));
+  pcs[1].connectionState = "failed";
+  pcs[1].onconnectionstatechange();
+  assert.deepEqual(failed, ["a", "c"]);
+  await m.onSignal("d", await sealSignal(key, RID, "d", "z", { k: "offer", sdp: "o" }));
+  m.drop("d");
+  m.closeAll();
+  assert.deepEqual(failed, ["a", "c"]);
+});
+
+test("our own failed channel() is not reported as a peer attempt", async () => {
+  const { m } = await setup("a", { timeoutMs: 20 });
+  const failed = [];
+  m.onAttemptFailed = (peer) => failed.push(peer);
+  await assert.rejects(m.channel("b"));
+  assert.deepEqual(failed, []);
 });

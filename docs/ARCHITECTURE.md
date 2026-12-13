@@ -72,8 +72,9 @@ Who does what:
 | `p2pframe.ts` | Wire format on the data channel: control messages and the binary frame header. No DOM, no crypto. |
 | `p2p.ts` | Sender: answers `get` with `start`, frames and `end`, with backpressure and an ack window. |
 | `p2ppull.ts` | Receiver: sends `get`, checks and joins the frames, opens each chunk, sends `ack`, returns a stream. |
-| `localplan.ts` | Pure decisions for local transfers: the two settings, the route, sealed `local-file` and `local-gone`, the fallback rule, caps. |
+| `localplan.ts` | Pure decisions for local transfers: the two settings, the route, sealed `local-file` and `local-gone` (bound to the sender id), the fallback rule, caps, announce pacing (10 a second), the rule for honoring `upload`. |
 | `localfiles.ts` | `LocalShare`: files this device holds, files others announced, downloads, the upload request on fallback. |
+| `unreachable.ts` | `LocalUnreachable`, the only error that lets a failed local download fall back to a server upload. |
 | `localview.ts` | DOM for the "On this network" list and the two switches. |
 | `ui.ts` | Small DOM helpers. |
 | `cmd/ferry` | Flags, wiring, start and graceful stop. |
@@ -334,7 +335,11 @@ Notes:
 - A frame is 1 byte version (1), 22 bytes fid, 4 bytes chunk index, 4 bytes frame index, 1 byte flags (bit 0 is the last frame of the chunk), then up to 64 KiB of payload. Numbers are big endian.
 - With `enc` true each chunk is sealed as in the chunk format of (f), so the receiver opens it with the same additional data. With `enc` false the chunk bytes go as they are and DTLS is the only protection. The sender's setting is in the announcement, and the receiver refuses a `start` that disagrees with it.
 - The sender stops reading ahead when the channel buffer is over 4 MiB (resumes under 1 MiB) and when 2 chunks are not acked.
-- The server does not replay `local-file`. A device that joins later hears nothing, so a sender announces again when the peer count goes up and when the key is set after a new `hello`. A device drops what a peer announced when that peer leaves, and the sender removes an entry with `local-gone`.
+- The server does not replay `local-file`. A device that joins later hears nothing, so a sender announces again when the peer count goes up and when the key is set after a new `hello`. A device drops what a peer announced when that peer leaves, and the sender removes an entry with `local-gone`. Announcements are sent at most 10 a second, so 50 held files do not use up the hub rate limit; a newer announcement for the same file replaces the waiting one.
+- `local-file` and `local-gone` are sealed with the additional data `RID:local-file:FROM` and `RID:local-gone:FROM`, where FROM is the sender's client id. A sealed announcement replayed under another sender does not open.
+- Fallback happens only for `LocalUnreachable` (channel did not open in time, connection failed or closed, the sending device went away, too many local connections, no `RTCPeerConnection`). A disk or quota error does not ask the sender to upload.
+- The sender honors `upload` from a peer only if that peer sent a `get` for the file on a data channel in the last 2 minutes, or its connection attempt to us failed or timed out in the last 2 minutes. A connection the peer started gives up at 70% of the usual 10 s so its failure is recorded before the peer asks.
+- `get` and `start` carry a short random `n`. The receiver ignores any `start` with another `n`, and any frame or `end` before its own `start`, so leftovers of an earlier pull of the same file are dropped. A failed pull sends `cancel` (except on a closed channel). A `get` for a running transfer stops the old one and starts a new one.
 
 #### Why there are no ICE servers
 
@@ -381,8 +386,8 @@ All WebSocket messages are JSON: `{type, from, data, to?, via?}`. The hub only r
 | `file` | server to clients | Everyone in the room, including the uploader | One file entry as JSON, sent when an upload session is done. |
 | `file-gone` | server to clients | Everyone in the room | The file id. |
 | `rtc` | client to server to one client | Only the client named in `to` (same room, not the sender). Not replayed. Max 16 KiB of data. | A sealed signal (base64url of iv + AES-GCM, additional data `RID:rtc:FROM:TO`) of JSON `{k: "offer"\|"answer", sdp}`, `{k: "ice", c}`, `{k: "want"}` or `{k: "upload", fid}`. |
-| `local-file` | client to server to clients | Everyone in the room except the sender. Not replayed. Max 4 KiB of data. | A sealed announcement (additional data `RID:local-file`) of JSON `{fid, name, type, size, enc, ts}`. |
-| `local-gone` | client to server to clients | Everyone in the room except the sender. Not replayed. Max 512 B of data. | A sealed file id (additional data `RID:local-gone`). |
+| `local-file` | client to server to clients | Everyone in the room except the sender. Not replayed. Max 4 KiB of data. | A sealed announcement (additional data `RID:local-file:FROM`, FROM is the sender) of JSON `{fid, name, type, size, enc, ts}`. |
+| `local-gone` | client to server to clients | Everyone in the room except the sender. Not replayed. Max 512 B of data. | A sealed file id (additional data `RID:local-gone:FROM`, FROM is the sender). |
 
 `rtc`, `local-file` and `local-gone` share one rate limit per client: a bucket of 60 messages that refills at 20 a second (`internal/hub/limit.go`). A message over its size cap, or sent with an empty bucket, is dropped without an answer. The hub never opens `data`, so it cannot tell a real signal from noise; the receiving page drops anything that does not open.
 

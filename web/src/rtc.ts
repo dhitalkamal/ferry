@@ -3,6 +3,7 @@
 
 import { isOfferer, openSignal, sealSignal } from "./rtcsignal.js";
 import type { Signal } from "./rtcsignal.js";
+import { LocalUnreachable } from "./unreachable.js";
 
 export { isOfferer, openSignal, sealSignal, signalAad } from "./rtcsignal.js";
 export type { Signal } from "./rtcsignal.js";
@@ -29,6 +30,7 @@ interface Entry {
   reject: (e: Error) => void;
   timer: ReturnType<typeof setTimeout>;
   announced: boolean; // onChannel already called
+  ours: boolean; // we called channel(); false when the peer started it
   remote: boolean; // the peer makes the offer
   gotOffer: boolean; // an offer is being, or was, applied
   localSent: boolean; // our offer or answer is in the send chain
@@ -44,6 +46,12 @@ export class RtcManager {
   onChannel: (peer: string, ch: RTCDataChannel) => void = () => {};
   // A peer asks us to upload a file we hold to the server (its direct try failed).
   onUpload: (peer: string, fid: string) => void = () => {};
+  // A connection we had open is forgotten. A channel closed from this side
+  // fires no close event, so this is how its serve() learns it is over.
+  onGone: (peer: string, ch: RTCDataChannel) => void = () => {};
+  // A connection the peer started never opened (timeout or failure, not a
+  // plain drop). The peer may then ask us to upload instead.
+  onAttemptFailed: (peer: string) => void = () => {};
   private peers = new Map<string, Entry>();
   private chains = new Map<string, Promise<void>>(); // outgoing signals, one chain per peer
   private early = new Map<string, { list: RTCIceCandidateInit[]; timer: ReturnType<typeof setTimeout> }>();
@@ -57,7 +65,7 @@ export class RtcManager {
     const have = this.peers.get(peer);
     if (have) return have.opened;
     const offerer = isOfferer(this.d.self(), peer);
-    const e = this.create(peer, !offerer);
+    const e = this.create(peer, !offerer, true);
     if (offerer) await this.startOffer(peer, e);
     else void this.emit(peer, { k: "want" });
     return e.opened;
@@ -107,12 +115,12 @@ export class RtcManager {
   drop(peer: string): void {
     this.dropEarly(peer);
     const e = this.peers.get(peer);
-    if (e) this.fail(peer, e, new Error("peer left"));
+    if (e) this.fail(peer, e, new Error("peer left"), false);
   }
 
   closeAll(): void {
     for (const peer of [...this.early.keys()]) this.dropEarly(peer);
-    for (const [peer, e] of [...this.peers]) this.fail(peer, e, new Error("local connection closed"));
+    for (const [peer, e] of [...this.peers]) this.fail(peer, e, new Error("local connection closed"), false);
   }
 
   private async onOffer(from: string, sdp: string): Promise<void> {
@@ -122,7 +130,7 @@ export class RtcManager {
     if (e?.gotOffer) return; // one offer per connection
     // an entry made by our own channel() call is used, not replaced
     if (!e) {
-      e = this.create(from, true);
+      e = this.create(from, true, false);
       const early = this.early.get(from);
       if (early) e.queue.push(...early.list);
       this.dropEarly(from);
@@ -175,7 +183,7 @@ export class RtcManager {
 
   private async onWant(from: string): Promise<void> {
     if (!isOfferer(this.d.self(), from) || this.peers.has(from)) return;
-    await this.startOffer(from, this.create(from, false));
+    await this.startOffer(from, this.create(from, false, false));
   }
 
   private dropEarly(peer: string): void {
@@ -189,10 +197,19 @@ export class RtcManager {
     for (const c of q) await e.pc.addIceCandidate(c);
   }
 
-  private create(peer: string, remote: boolean): Entry {
-    if (this.peers.size >= MAX_PEERS) throw new Error("too many local connections");
+  private create(peer: string, remote: boolean, ours: boolean): Entry {
+    if (this.peers.size >= MAX_PEERS) throw new LocalUnreachable("too many local connections");
     const cfg: RTCConfiguration = { iceServers: [] };
-    const pc = this.d.makePc ? this.d.makePc(cfg) : new RTCPeerConnection(cfg);
+    let pc: RTCPeerConnection;
+    try {
+      pc = this.d.makePc ? this.d.makePc(cfg) : new RTCPeerConnection(cfg);
+    } catch (err) {
+      throw new LocalUnreachable(err instanceof Error ? err.message : "local connection failed");
+    }
+    // The peer's own timer starts before ours (its message needs time to
+    // arrive), so a connection it started gives up first. That way its upload
+    // request finds our failed attempt already recorded.
+    const ms = this.d.timeoutMs ?? OPEN_TIMEOUT_MS;
     let resolve!: (ch: RTCDataChannel) => void;
     let reject!: (e: Error) => void;
     const opened = new Promise<RTCDataChannel>((res, rej) => {
@@ -202,8 +219,8 @@ export class RtcManager {
     opened.catch(() => {}); // callers that never await it must not trigger unhandled rejections
     const e: Entry = {
       pc, queue: [], remoteSet: false, ch: null, opened, resolve, reject,
-      timer: setTimeout(() => this.fail(peer, e, new Error("local connection timed out")), this.d.timeoutMs ?? OPEN_TIMEOUT_MS),
-      announced: false, remote, gotOffer: false, localSent: false, outIce: [],
+      timer: setTimeout(() => this.fail(peer, e, new Error("local connection timed out")), ours ? ms : Math.floor(ms * 0.7)),
+      announced: false, ours, remote, gotOffer: false, localSent: false, outIce: [],
     };
     this.peers.set(peer, e);
     pc.onicecandidate = (ev) => {
@@ -253,14 +270,18 @@ export class RtcManager {
   }
 
   // forget the connection (only if it is still the current one) and close it
-  private fail(peer: string, e: Entry, err: Error): void {
+  private fail(peer: string, e: Entry, err: Error, report = true): void {
     clearTimeout(e.timer);
-    if (this.peers.get(peer) === e) this.peers.delete(peer);
-    e.reject(err);
+    const current = this.peers.get(peer) === e;
+    if (current) this.peers.delete(peer);
+    e.reject(new LocalUnreachable(err.message));
     try {
       e.pc.close();
     } catch {
       // already closed
     }
+    if (!current) return;
+    if (e.announced && e.ch) this.onGone(peer, e.ch);
+    else if (report && !e.ours) this.onAttemptFailed(peer);
   }
 }

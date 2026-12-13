@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { CHUNK_SIZE } from "../static/js/chunks.js";
 import { generateRoomKey } from "../static/js/crypto.js";
 import { DownloadCancelled } from "../static/js/downloader.js";
+import { LocalUnreachable } from "../static/js/unreachable.js";
 import { HIGH_WATER, LOW_WATER, pull, serve } from "../static/js/p2p.js";
 import { HEADER_LEN, MAX_PAYLOAD, WINDOW, decodeFrame, encodeFrame, parseControl } from "../static/js/p2pframe.js";
 
@@ -341,4 +342,74 @@ test("receiver refuses a chunk beyond the window", async () => {
   const err = await p;
   assert.ok(err instanceof Error);
   assert.equal(err.message, MSG_CORRUPT);
+});
+
+test("a failed pull cancels the sender, and a retry on the same channel works", async () => {
+  const bytes = plainBytes(5000);
+  const { pair, stop, opts } = await setup(bytes, true, { frameSize: 100, enc: false });
+  await assert.rejects(collect(pull(pair.a, opts)), { message: MSG_CORRUPT });
+  assert.ok(pair.log.some((l) => l.from === "a" && l.kind === "cancel"));
+  const out = await collect(pull(pair.a, { ...opts, enc: true }));
+  assert.equal(Buffer.compare(out, bytes), 0);
+  stop();
+});
+
+test("cancel then an immediate re-pull succeeds", async () => {
+  const bytes = plainBytes(5000);
+  const { pair, stop, opts } = await setup(bytes, false, { frameSize: 100 });
+  const ac = new AbortController();
+  const first = collect(pull(pair.a, { ...opts, signal: ac.signal })).catch((e) => e);
+  ac.abort();
+  const second = collect(pull(pair.a, opts));
+  assert.ok((await first) instanceof DownloadCancelled);
+  assert.equal(Buffer.compare(await second, bytes), 0);
+  stop();
+});
+
+test("a get for a running transfer restarts it", async () => {
+  const bytes = plainBytes(5000);
+  const { pair, stop, opts } = await setup(bytes, false, { frameSize: 100 });
+  const dup = pull(pair.a, opts);
+  const r = dup.getReader();
+  await new Promise((res) => setTimeout(res, 20));
+  const out = await collect(pull(pair.a, opts));
+  assert.equal(Buffer.compare(out, bytes), 0);
+  await r.cancel().catch(() => {});
+  stop();
+});
+
+test("after a failed pull the sender sends no more frames", async () => {
+  const { pair, stop, opts } = await setup(plainBytes(2 * CHUNK_SIZE), true, { enc: false });
+  await assert.rejects(collect(pull(pair.a, opts)), { message: MSG_CORRUPT });
+  await new Promise((r) => setTimeout(r, 100));
+  const frames = () => pair.log.filter((l) => l.from === "b" && l.kind === "frame").length;
+  const n = frames();
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(frames(), n);
+  assert.ok(n < (2 * CHUNK_SIZE) / MAX_PAYLOAD);
+  assert.ok(!pair.log.some((l) => l.kind === "end"));
+  stop();
+});
+
+test("frames and an end that arrive before our start are ignored", async () => {
+  const key = await generateRoomKey();
+  const pair = channelPair();
+  const done = collect(pull(pair.a, { key, rid: RID, fid: FID, size: 4, enc: false }));
+  pair.b.send(encodeFrame({ fid: FID, chunk: 7, index: 9, last: true, payload: new Uint8Array(3) }));
+  pair.b.send(JSON.stringify({ t: "end", fid: FID }));
+  pair.b.send(JSON.stringify({ t: "start", fid: FID, size: 4, enc: false, n: "someoneelse" }));
+  pair.b.send(JSON.stringify({ t: "start", fid: FID, size: 4, enc: false }));
+  pair.b.send(encodeFrame({ fid: FID, chunk: 0, index: 0, last: true, payload: new Uint8Array([1, 2, 3, 4]) }));
+  pair.b.send(JSON.stringify({ t: "end", fid: FID }));
+  assert.deepEqual([...(await done)], [1, 2, 3, 4]);
+});
+
+test("a pull that fails on a closed channel sends no cancel and is unreachable", async () => {
+  const s = await setup(plainBytes(CHUNK_SIZE), false);
+  s.pair.a.readyState = "closed";
+  const err = await collect(pull(s.pair.a, s.opts)).catch((e) => e);
+  assert.ok(err instanceof LocalUnreachable);
+  assert.equal(err.message, MSG_GONE);
+  assert.ok(!s.pair.log.some((l) => l.kind === "cancel"));
+  s.stop();
 });

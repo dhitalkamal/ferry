@@ -43,6 +43,9 @@ export function decodeFrame(data) {
         payload: bytes.subarray(HEADER_LEN),
     };
 }
+const NONCE_RE = /^[A-Za-z0-9_-]{1,16}$/;
+// a bad nonce becomes one that never matches, so the message is not trusted
+const nonce = (v) => (typeof v === "string" && NONCE_RE.test(v) ? v : "!");
 export function parseControl(data) {
     if (typeof data !== "string")
         return null;
@@ -60,6 +63,7 @@ export function parseControl(data) {
         return null;
     switch (o.t) {
         case "get":
+            return o.n === undefined ? { t: "get", fid: o.fid } : { t: "get", fid: o.fid, n: nonce(o.n) };
         case "cancel":
         case "end":
             return { t: o.t, fid: o.fid };
@@ -70,7 +74,7 @@ export function parseControl(data) {
         case "start":
             if (typeof o.size !== "number" || typeof o.enc !== "boolean")
                 return null;
-            return { t: "start", fid: o.fid, size: o.size, enc: o.enc };
+            return o.n === undefined ? { t: "start", fid: o.fid, size: o.size, enc: o.enc } : { t: "start", fid: o.fid, size: o.size, enc: o.enc, n: nonce(o.n) };
         case "err":
             return { t: "err", fid: o.fid, msg: typeof o.msg === "string" ? o.msg.slice(0, 200) : "" };
         default:

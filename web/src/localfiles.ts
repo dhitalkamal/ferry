@@ -13,9 +13,12 @@ import { saveDownload } from "./save.js";
 import {
   MAX_HELD,
   MAX_REMOTE,
+  Paced,
+  UploadGate,
   addCapped,
   dropSender,
   localSource,
+  mergeRemote,
   openAnnounce,
   openGone,
   readEnc,
@@ -26,10 +29,11 @@ import {
   shouldFallback,
   type Announce,
 } from "./localplan.js";
-import { localRow, setDl, textButton, type Dl } from "./localview.js";
+import { heldRows, remoteRows, setDl, type Dl } from "./localview.js";
 
 const MAX_NAME_CHARS = 200;
 const ANNOUNCE_DELAY_MS = 300;
+const clock = { now: () => Date.now(), later: (f: () => void, ms: number) => window.setTimeout(f, ms), cancel: (h: unknown) => window.clearTimeout(h as number) };
 
 export interface LocalDeps {
   box: HTMLElement; // the whole section, hidden while the list is empty
@@ -37,6 +41,7 @@ export interface LocalDeps {
   rtc: RtcManager;
   key: () => CryptoKey | null;
   rid: () => string;
+  self: () => string; // our client id, bound into local-file and local-gone
   peers: () => number;
   nameOf: (id: string) => string;
   send: (type: string, data: string) => boolean;
@@ -61,7 +66,9 @@ interface Remote {
 export class LocalShare {
   private held = new Map<string, Held>();
   private remote = new Map<string, Remote>();
-  private stops = new Set<() => void>();
+  private stops = new Map<RTCDataChannel, () => void>();
+  private pace = new Paced(clock);
+  private gate = new UploadGate();
   private rid = "";
   private raw: string | null = null;
   private timer: number | undefined;
@@ -70,8 +77,10 @@ export class LocalShare {
     private d: LocalDeps,
     private store: Pick<Storage, "getItem">,
   ) {
-    d.rtc.onChannel = (_peer, ch) => this.attach(ch);
-    d.rtc.onUpload = (_peer, fid) => this.onUploadAsk(fid);
+    d.rtc.onChannel = (peer, ch) => this.attach(peer, ch);
+    d.rtc.onGone = (_peer, ch) => this.stops.get(ch)?.();
+    d.rtc.onAttemptFailed = (peer) => this.gate.noteFailed(peer, Date.now());
+    d.rtc.onUpload = (peer, fid) => this.onUploadAsk(peer, fid);
     window.addEventListener("pagehide", () => this.stopAll());
   }
 
@@ -79,7 +88,7 @@ export class LocalShare {
   onHello(rid: string): void {
     this.stopAll();
     this.dropRemote();
-    if (rid !== this.rid) this.held.clear();
+    if (rid !== this.rid) this.clearHeld();
     this.rid = rid;
     this.render();
   }
@@ -92,7 +101,7 @@ export class LocalShare {
     this.stopAll();
     this.dropRemote();
     // held files stay for a new key of the same room and are announced again
-    if (!key) this.held.clear();
+    if (!key) this.clearHeld();
     this.raw = key ? raw : null;
     this.render();
     if (key) this.announceSoon();
@@ -103,9 +112,15 @@ export class LocalShare {
   }
 
   stopAll(): void {
-    for (const s of [...this.stops]) s();
+    for (const s of [...this.stops.values()]) s();
     this.stops.clear();
+    this.gate.clear();
     this.d.rtc.closeAll();
+  }
+
+  private clearHeld(): void {
+    this.held.clear();
+    this.pace.clear();
   }
 
   private dropRemote(): void {
@@ -125,7 +140,7 @@ export class LocalShare {
       this.d.say("Too many files shared on this network; sending through the server.");
       return false;
     }
-    void this.announce(fid, held);
+    this.pace.push(fid, () => void this.announce(fid, held));
     this.render();
     return true;
   }
@@ -134,15 +149,16 @@ export class LocalShare {
     if (this.held.size === 0) return;
     window.clearTimeout(this.timer);
     this.timer = window.setTimeout(() => {
-      for (const [fid, h] of this.held) void this.announce(fid, h);
+      for (const [fid, h] of this.held) this.pace.push(fid, () => void this.announce(fid, h));
     }, ANNOUNCE_DELAY_MS);
   }
 
   private async announce(fid: string, h: Held): Promise<void> {
     const key = this.d.key();
-    if (!key) return;
+    const self = this.d.self();
+    if (!key || !self) return;
     try {
-      const data = await sealAnnounce(key, this.d.rid(), { fid, name: h.meta.name, type: h.meta.type, size: h.meta.size, enc: h.encrypt, ts: h.ts });
+      const data = await sealAnnounce(key, this.d.rid(), self, { fid, name: h.meta.name, type: h.meta.type, size: h.meta.size, enc: h.encrypt, ts: h.ts });
       if (this.held.get(fid) === h) this.d.send("local-file", data);
     } catch {
       this.d.say("Could not share a file on this network.");
@@ -151,16 +167,16 @@ export class LocalShare {
     }
   }
 
-  private attach(ch: RTCDataChannel): void {
+  private attach(peer: string, ch: RTCDataChannel): void {
     const key = this.d.key();
     if (!key) return;
-    const stop = serve(ch, (fid) => this.lookup(fid), { key, rid: this.d.rid() });
+    const stop = serve(ch, (fid) => this.lookup(fid), { key, rid: this.d.rid(), onGet: (fid) => this.gate.noteGet(peer, fid, Date.now()) });
     const end = () => {
       stop();
-      this.stops.delete(end);
+      this.stops.delete(ch);
       ch.removeEventListener("close", end);
     };
-    this.stops.add(end);
+    this.stops.set(ch, end);
     ch.addEventListener("close", end);
   }
 
@@ -169,9 +185,10 @@ export class LocalShare {
     return h ? { file: h.file, meta: h.meta, encrypt: h.encrypt } : undefined;
   }
 
-  private onUploadAsk(fid: string): void {
+  // only after that peer really tried: a plain "upload" is not enough
+  private onUploadAsk(peer: string, fid: string): void {
     const h = this.held.get(fid);
-    if (!h || h.uploaded) return;
+    if (!h || h.uploaded || !this.gate.allow(peer, fid, Date.now())) return;
     this.uploadHeld(h);
   }
 
@@ -186,9 +203,10 @@ export class LocalShare {
     this.held.delete(fid);
     this.render();
     const key = this.d.key();
-    if (!key) return;
+    const self = this.d.self();
+    if (!key || !self) return;
     try {
-      this.d.send("local-gone", await sealGone(key, this.d.rid(), fid));
+      this.d.send("local-gone", await sealGone(key, this.d.rid(), self, fid));
     } catch {
       // peers drop the entry when this device leaves
     }
@@ -199,19 +217,16 @@ export class LocalShare {
     if (!key || !from) return;
     const my = this.raw;
     const rid = this.d.rid();
-    const a = await openAnnounce(key, rid, data);
+    const a = await openAnnounce(key, rid, from, data);
     if (!a || my !== this.raw || this.d.key() !== key || this.d.rid() !== rid) return;
-    // a fid belongs to the device that announced it first
-    const prev = this.remote.get(a.fid);
-    if ((prev && prev.from !== from) || this.held.has(a.fid)) return;
-    if (!addCapped(this.remote, a.fid, { from, a, dl: prev?.dl }, MAX_REMOTE)) return;
-    this.render();
+    // an existing entry is updated in place: a running download holds it
+    if (mergeRemote(this.remote, from, a, this.held.has(a.fid), MAX_REMOTE, () => ({ from, a })) !== "ignored") this.render();
   }
 
   async onLocalGone(from: string, data: string): Promise<void> {
     const key = this.d.key();
     if (!key) return;
-    const fid = await openGone(key, this.d.rid(), data);
+    const fid = await openGone(key, this.d.rid(), from, data);
     const r = fid ? this.remote.get(fid) : undefined;
     if (!fid || !r || r.from !== from) return;
     r.dl?.abort.abort();
@@ -281,27 +296,10 @@ export class LocalShare {
   }
 
   render(): void {
-    const items: HTMLElement[] = [];
-    for (const [fid, h] of [...this.held].sort((x, y) => y[1].ts - x[1].ts)) {
-      const a: Announce = { fid, name: h.meta.name, type: h.meta.type, size: h.meta.size, enc: h.encrypt, ts: h.ts };
-      const sub = `${formatSize(a.size)} - ${h.uploaded ? "Uploaded to server - " : ""}Keep this page open`;
-      items.push(
-        localRow(a, sub, [
-          textButton("Stop sharing", () => void this.stopSharing(fid)),
-          textButton(h.uploaded ? "Uploaded" : "Upload to server", () => this.uploadHeld(h), h.uploaded),
-        ]),
-      );
-    }
-    for (const r of [...this.remote.values()].sort((x, y) => y.a.ts - x.a.ts)) {
-      const from = this.d.nameOf(r.from);
-      const sub = `${formatSize(r.a.size)}${from ? ` - from ${from}` : ""}`;
-      const dl = r.dl;
-      items.push(
-        localRow(r.a, dl ? dl.text : sub, [
-          dl ? textButton("Cancel", () => dl.abort.abort()) : textButton("Download", () => void this.download(r)),
-        ], dl),
-      );
-    }
+    const items = [
+      ...heldRows(this.held, (fid) => void this.stopSharing(fid), (h) => this.uploadHeld(h)),
+      ...remoteRows(this.remote, this.d.nameOf, (r) => void this.download(r)),
+    ];
     this.d.list.replaceChildren(...items);
     this.d.box.hidden = items.length === 0;
   }

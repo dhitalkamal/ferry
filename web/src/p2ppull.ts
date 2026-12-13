@@ -6,6 +6,7 @@ import { DownloadCancelled, MSG_CORRUPT, MSG_DECRYPT } from "./downloader.js";
 import { FID_RE, MAX_PAYLOAD, WINDOW, decodeFrame, messageData, parseControl } from "./p2pframe.js";
 import type { ChannelLike } from "./p2pframe.js";
 import { UserError } from "./races.js";
+import { LocalUnreachable } from "./unreachable.js";
 
 export interface PullProgress {
   done: number;
@@ -35,6 +36,8 @@ export function pull(ch: ChannelLike, o: PullOpts): ReadableStream<Uint8Array<Ar
   const count = size === 0 ? 0 : chunkCount(size);
   ch.binaryType = "arraybuffer";
 
+  const nonce = Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => b.toString(16).padStart(2, "0")).join("");
+  let asked = false; // our get is on the wire
   let started = false;
   let finished = false;
   let ctrl!: ReadableStreamDefaultController<Uint8Array<ArrayBuffer>>;
@@ -69,20 +72,22 @@ export function pull(ch: ChannelLike, o: PullOpts): ReadableStream<Uint8Array<Ar
     ch.removeEventListener("close", onClose);
     o.signal?.removeEventListener("abort", onAbort);
   };
-  const fail = (err: Error) => {
+  const sendCancel = () => {
+    if (ch.readyState === "open") ch.send(JSON.stringify({ t: "cancel", fid }));
+  };
+  // every failure stops the sender too, or its leftover frames would reach a
+  // retry on this channel; only a closed channel has nobody left to tell
+  const fail = (err: Error, cancel = true) => {
     if (finished) return;
     finished = true;
     detach();
+    if (cancel && asked) sendCancel();
     try {
       ctrl.error(err);
     } catch {
       // stream already closed by the consumer
     }
   };
-  const sendCancel = () => {
-    if (ch.readyState === "open") ch.send(JSON.stringify({ t: "cancel", fid }));
-  };
-
   const finishChunk = (i: number, sealed: Uint8Array<ArrayBuffer>) => {
     queue = queue.then(async () => {
       if (finished) return;
@@ -122,7 +127,8 @@ export function pull(ch: ChannelLike, o: PullOpts): ReadableStream<Uint8Array<Ar
     const f = decodeFrame(data);
     if (!f) return fail(new UserError(MSG_CORRUPT));
     if (f.fid !== fid) return; // another pull on this channel
-    if (!started || chunk >= count || f.chunk >= handed + WINDOW || f.chunk !== chunk || f.index !== frame || f.payload.length > MAX_PAYLOAD) {
+    if (!started) return; // left over from an earlier pull of this fid
+    if ( chunk >= count || f.chunk >= handed + WINDOW || f.chunk !== chunk || f.index !== frame || f.payload.length > MAX_PAYLOAD) {
       return fail(new UserError(MSG_CORRUPT));
     }
     const want = plainLen(chunk) + (o.enc ? CHUNK_OVERHEAD : 0);
@@ -154,10 +160,12 @@ export function pull(ch: ChannelLike, o: PullOpts): ReadableStream<Uint8Array<Ar
     const c = parseControl(data);
     if (!c || c.fid !== fid) return;
     if (c.t === "start") {
+      if (c.n !== undefined && c.n !== nonce) return; // the start of an earlier pull
       if (started || c.enc !== o.enc || c.size !== size) return fail(new UserError(MSG_CORRUPT));
       started = true;
     } else if (c.t === "end") {
-      if (!started || chunk !== count || partLen !== 0) return fail(new UserError(MSG_CORRUPT));
+      if (!started) return; // the end of an earlier pull of this fid
+      if (chunk !== count || partLen !== 0) return fail(new UserError(MSG_CORRUPT));
       queue = queue.then(() => {
         if (finished) return;
         if (received !== size) return fail(new UserError(MSG_CORRUPT));
@@ -169,11 +177,9 @@ export function pull(ch: ChannelLike, o: PullOpts): ReadableStream<Uint8Array<Ar
     }
   }
   function onClose(): void {
-    fail(new Error(MSG_GONE));
+    fail(new LocalUnreachable(MSG_GONE), false);
   }
   function onAbort(): void {
-    if (finished) return;
-    sendCancel();
     fail(new DownloadCancelled());
   }
 
@@ -185,12 +191,13 @@ export function pull(ch: ChannelLike, o: PullOpts): ReadableStream<Uint8Array<Ar
     start(c) {
       ctrl = c;
       if (o.signal?.aborted) return fail(new DownloadCancelled());
-      if (ch.readyState !== "open") return fail(new Error(MSG_GONE));
+      if (ch.readyState !== "open") return fail(new LocalUnreachable(MSG_GONE), false);
       ch.addEventListener("message", onMessage);
       ch.addEventListener("close", onClose);
       o.signal?.addEventListener("abort", onAbort);
       report(0);
-      ch.send(JSON.stringify({ t: "get", fid }));
+      ch.send(JSON.stringify({ t: "get", fid, n: nonce }));
+      asked = true;
     },
     cancel() {
       ready.length = 0;

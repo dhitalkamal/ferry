@@ -1,7 +1,8 @@
 // DOM pieces for local transfers: the two settings switches and one list row.
 
+import type { FileMeta } from "./crypto.js";
 import type { DownloadProgress } from "./downloader.js";
-import { downloadText, fileKind } from "./files.js";
+import { downloadText, fileKind, formatSize } from "./files.js";
 import { ENC_KEY, LOCAL_KEY, readEnc, readLocal, writeEnc, writeLocal, type Announce } from "./localplan.js";
 
 export const NOT_E2E_TITLE =
@@ -109,4 +110,42 @@ export function localRow(a: Announce, sub: string, buttons: HTMLElement[], dl?: 
   }
   li.append(icon(a.type), grow, ...buttons);
   return li;
+}
+
+export interface HeldView {
+  meta: FileMeta;
+  encrypt: boolean;
+  ts: number;
+  uploaded: boolean;
+}
+
+export function heldRows<H extends HeldView>(held: Map<string, H>, stop: (fid: string) => void, upload: (h: H) => void): HTMLElement[] {
+  const rows: HTMLElement[] = [];
+  for (const [fid, h] of [...held].sort((x, y) => y[1].ts - x[1].ts)) {
+    const a: Announce = { fid, name: h.meta.name, type: h.meta.type, size: h.meta.size, enc: h.encrypt, ts: h.ts };
+    const sub = `${formatSize(a.size)} - ${h.uploaded ? "Uploaded to server - " : ""}Keep this page open`;
+    rows.push(
+      localRow(a, sub, [
+        textButton("Stop sharing", () => stop(fid)),
+        textButton(h.uploaded ? "Uploaded" : "Upload to server", () => upload(h), h.uploaded),
+      ]),
+    );
+  }
+  return rows;
+}
+
+export function remoteRows<R extends { from: string; a: Announce; dl?: Dl }>(
+  remote: Map<string, R>,
+  nameOf: (id: string) => string,
+  download: (r: R) => void,
+): HTMLElement[] {
+  return [...remote.values()]
+    .sort((x, y) => y.a.ts - x.a.ts)
+    .map((r) => {
+      const from = nameOf(r.from);
+      const sub = `${formatSize(r.a.size)}${from ? ` - from ${from}` : ""}`;
+      const dl = r.dl;
+      const btn = dl ? textButton("Cancel", () => dl.abort.abort()) : textButton("Download", () => download(r));
+      return localRow(r.a, dl ? dl.text : sub, [btn], dl);
+    });
 }

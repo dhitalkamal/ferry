@@ -214,6 +214,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
         rtc,
         key: () => roomKey,
         rid: () => rid,
+        self: () => selfId,
         peers: () => peers,
         nameOf: (id) => names.get(id) ?? "",
         send: (type, data) => socket.send({ type, from: "", data }),

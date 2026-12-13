@@ -46,12 +46,12 @@ export function serve(ch, lookup, o) {
             });
         }
     };
-    const run = async (fid, entry, t) => {
+    const run = async (fid, entry, t, n) => {
         const size = entry.file.size;
         if (size > MAX_FILE_BYTES)
             return sendCtl({ t: "err", fid, msg: "file is larger than 10 GiB" });
         const count = size === 0 ? 0 : chunkCount(size);
-        sendCtl({ t: "start", fid, size, enc: entry.encrypt });
+        sendCtl({ t: "start", fid, size, enc: entry.encrypt, n });
         for (let i = 0; i < count; i++) {
             await waitAck(t, i);
             if (t.cancelled || !open())
@@ -74,7 +74,7 @@ export function serve(ch, lookup, o) {
         if (!t.cancelled)
             sendCtl({ t: "end", fid });
     };
-    const start = (fid, prev) => {
+    const start = (fid, prev, n) => {
         const t = { cancelled: false, acked: -1, wake: null, done: Promise.resolve() };
         active.set(fid, t);
         t.done = (async () => {
@@ -85,7 +85,7 @@ export function serve(ch, lookup, o) {
             if (!entry)
                 return sendCtl({ t: "err", fid, msg: "this file is not shared any more" });
             try {
-                await run(fid, entry, t);
+                await run(fid, entry, t, n);
             }
             catch {
                 if (!t.cancelled)
@@ -112,9 +112,11 @@ export function serve(ch, lookup, o) {
             }
         }
         else if (c.t === "get") {
-            if (cur && !cur.cancelled)
-                return; // duplicate get for a running transfer
-            start(c.fid, cur);
+            // a get for a running transfer is a retry: the old one stops first
+            if (cur)
+                cancelTransfer(cur);
+            o.onGet?.(c.fid);
+            start(c.fid, cur, c.n);
         }
     };
     const onClose = () => stop();

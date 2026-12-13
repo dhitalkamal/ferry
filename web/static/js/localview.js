@@ -1,5 +1,5 @@
 // DOM pieces for local transfers: the two settings switches and one list row.
-import { downloadText, fileKind } from "./files.js";
+import { downloadText, fileKind, formatSize } from "./files.js";
 import { ENC_KEY, LOCAL_KEY, readEnc, readLocal, writeEnc, writeLocal } from "./localplan.js";
 export const NOT_E2E_TITLE = "This file goes straight between devices on your Wi-Fi. The browser still encrypts the link, but Ferry's own end-to-end encryption is off for it.";
 /** Wires the two switches in the devices sheet to storage. */
@@ -94,4 +94,27 @@ export function localRow(a, sub, buttons, dl) {
     }
     li.append(icon(a.type), grow, ...buttons);
     return li;
+}
+export function heldRows(held, stop, upload) {
+    const rows = [];
+    for (const [fid, h] of [...held].sort((x, y) => y[1].ts - x[1].ts)) {
+        const a = { fid, name: h.meta.name, type: h.meta.type, size: h.meta.size, enc: h.encrypt, ts: h.ts };
+        const sub = `${formatSize(a.size)} - ${h.uploaded ? "Uploaded to server - " : ""}Keep this page open`;
+        rows.push(localRow(a, sub, [
+            textButton("Stop sharing", () => stop(fid)),
+            textButton(h.uploaded ? "Uploaded" : "Upload to server", () => upload(h), h.uploaded),
+        ]));
+    }
+    return rows;
+}
+export function remoteRows(remote, nameOf, download) {
+    return [...remote.values()]
+        .sort((x, y) => y.a.ts - x.a.ts)
+        .map((r) => {
+        const from = nameOf(r.from);
+        const sub = `${formatSize(r.a.size)}${from ? ` - from ${from}` : ""}`;
+        const dl = r.dl;
+        const btn = dl ? textButton("Cancel", () => dl.abort.abort()) : textButton("Download", () => download(r));
+        return localRow(r.a, dl ? dl.text : sub, [btn], dl);
+    });
 }

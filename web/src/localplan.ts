@@ -7,6 +7,9 @@ import { DownloadCancelled } from "./downloader.js";
 import { FID_RE } from "./p2pframe.js";
 import type { ChannelLike } from "./p2pframe.js";
 import { UserError } from "./races.js";
+import { LocalUnreachable } from "./unreachable.js";
+
+export { LocalUnreachable };
 
 export const LOCAL_KEY = "ferry:local";
 export const ENC_KEY = "ferry:local-enc";
@@ -43,11 +46,10 @@ export function route(s: { local: boolean; peers: number; keyReady: boolean }): 
 }
 
 /** A failed local download falls back to the server only when the device could
- * not be reached. A cancel, a decrypt or corrupt error, or a sender that
- * refused (all UserError or cancel) must not. */
+ * not be reached or was lost. A disk or quota error, a cancel, a decrypt or
+ * corrupt error, or a sender that refused must not. */
 export function shouldFallback(err: unknown): boolean {
-  if (err instanceof DownloadCancelled || err instanceof UserError) return false;
-  return err instanceof Error;
+  return err instanceof LocalUnreachable;
 }
 
 export interface Announce {
@@ -62,22 +64,24 @@ export interface Announce {
 const te = new TextEncoder();
 const td = new TextDecoder("utf-8", { fatal: true });
 
-export const announceAad = (rid: string): string => `${rid}:local-file`;
-export const goneAad = (rid: string): string => `${rid}:local-gone`;
+// the sender id is in the AAD, so a sealed message replayed under another
+// sender (or by a hub that rewrites from) does not open
+export const announceAad = (rid: string, from: string): string => `${rid}:local-file:${from}`;
+export const goneAad = (rid: string, from: string): string => `${rid}:local-gone:${from}`;
 
-export async function sealAnnounce(key: CryptoKey, rid: string, a: Announce): Promise<string> {
+export async function sealAnnounce(key: CryptoKey, rid: string, from: string, a: Announce): Promise<string> {
   const plain = te.encode(JSON.stringify(a));
   if (plain.length > MAX_ANNOUNCE) throw new Error("announcement too large");
-  const data = b64uEncode(await encryptBytes(key, announceAad(rid), plain));
+  const data = b64uEncode(await encryptBytes(key, announceAad(rid, from), plain));
   if (data.length > MAX_ANNOUNCE) throw new Error("announcement too large");
   return data;
 }
 
 /** null for anything that does not open, has the wrong shape, or is too big. */
-export async function openAnnounce(key: CryptoKey, rid: string, data: string): Promise<Announce | null> {
+export async function openAnnounce(key: CryptoKey, rid: string, from: string, data: string): Promise<Announce | null> {
   try {
     if (typeof data !== "string" || data.length > MAX_ANNOUNCE) return null;
-    const plain = await decryptBytes(key, announceAad(rid), b64uDecode(data));
+    const plain = await decryptBytes(key, announceAad(rid, from), b64uDecode(data));
     const m = JSON.parse(td.decode(plain)) as Record<string, unknown> | null;
     if (m === null || typeof m !== "object") return null;
     if (typeof m.fid !== "string" || !FID_RE.test(m.fid)) return null;
@@ -91,14 +95,14 @@ export async function openAnnounce(key: CryptoKey, rid: string, data: string): P
   }
 }
 
-export async function sealGone(key: CryptoKey, rid: string, fid: string): Promise<string> {
-  return b64uEncode(await encryptBytes(key, goneAad(rid), te.encode(fid)));
+export async function sealGone(key: CryptoKey, rid: string, from: string, fid: string): Promise<string> {
+  return b64uEncode(await encryptBytes(key, goneAad(rid, from), te.encode(fid)));
 }
 
-export async function openGone(key: CryptoKey, rid: string, data: string): Promise<string | null> {
+export async function openGone(key: CryptoKey, rid: string, from: string, data: string): Promise<string | null> {
   try {
     if (typeof data !== "string" || data.length > 512) return null;
-    const fid = td.decode(await decryptBytes(key, goneAad(rid), b64uDecode(data)));
+    const fid = td.decode(await decryptBytes(key, goneAad(rid, from), b64uDecode(data)));
     return FID_RE.test(fid) ? fid : null;
   } catch {
     return null;
@@ -110,6 +114,26 @@ export function addCapped<V>(map: Map<string, V>, fid: string, v: V, max: number
   if (!map.has(fid) && map.size >= max) return false;
   map.set(fid, v);
   return true;
+}
+
+/** Applies an announcement to the remote list. An entry that exists is changed
+ * in place: a running download holds the same object and must keep it. */
+export function mergeRemote<V extends { from: string; a: Announce }>(
+  map: Map<string, V>,
+  from: string,
+  a: Announce,
+  held: boolean,
+  max: number,
+  make: () => V,
+): "added" | "updated" | "ignored" {
+  const prev = map.get(a.fid);
+  // a fid belongs to the device that announced it first
+  if ((prev && prev.from !== from) || held) return "ignored";
+  if (prev) {
+    prev.a = a;
+    return "updated";
+  }
+  return addCapped(map, a.fid, make(), max) ? "added" : "ignored";
 }
 
 /** Removes every entry whose sender is `from`; returns the removed fids. */
@@ -161,4 +185,90 @@ export function localSource(
     },
     { highWaterMark: 0 },
   );
+}
+
+export const ANNOUNCE_PER_SEC = 10;
+export const UPLOAD_WINDOW_MS = 2 * 60 * 1000;
+
+export interface Clock {
+  now(): number;
+  later(fn: () => void, ms: number): unknown;
+  cancel(h: unknown): void;
+}
+
+/** Runs queued jobs at most `perSec` a second. A job pushed again under the
+ * same key replaces the waiting one and keeps its place in line. */
+export class Paced {
+  private q = new Map<string, () => void>();
+  private last = -Infinity;
+  private h: unknown = null;
+
+  constructor(
+    private clock: Clock,
+    private perSec = ANNOUNCE_PER_SEC,
+  ) {}
+
+  push(key: string, job: () => void): void {
+    this.q.set(key, job);
+    if (this.h === null) this.step();
+  }
+
+  clear(): void {
+    this.q.clear();
+    if (this.h !== null) this.clock.cancel(this.h);
+    this.h = null;
+  }
+
+  private step(): void {
+    this.h = null;
+    if (this.q.size === 0) return;
+    const gap = 1000 / this.perSec;
+    const wait = this.last + gap - this.clock.now();
+    if (wait > 0) {
+      this.h = this.clock.later(() => this.step(), wait);
+      return;
+    }
+    const [key, job] = this.q.entries().next().value as [string, () => void];
+    this.q.delete(key);
+    this.last = this.clock.now();
+    job();
+    if (this.q.size > 0) this.h = this.clock.later(() => this.step(), gap);
+  }
+}
+
+/** When to honor "upload" from a peer: only after that peer really tried.
+ * It tried when it asked for the file over a data channel, or when its
+ * connection attempt to us failed, within the window. */
+export class UploadGate {
+  private gets = new Map<string, number>(); // `${peer} ${fid}` -> time
+  private fails = new Map<string, number>(); // peer -> time
+
+  constructor(private ttl = UPLOAD_WINDOW_MS) {}
+
+  noteGet(peer: string, fid: string, now: number): void {
+    this.gets.set(`${peer} ${fid}`, now);
+    this.sweep(now);
+  }
+
+  noteFailed(peer: string, now: number): void {
+    this.fails.set(peer, now);
+    this.sweep(now);
+  }
+
+  allow(peer: string, fid: string, now: number): boolean {
+    const g = this.gets.get(`${peer} ${fid}`);
+    const f = this.fails.get(peer);
+    return (g !== undefined && now - g <= this.ttl) || (f !== undefined && now - f <= this.ttl);
+  }
+
+  clear(): void {
+    this.gets.clear();
+    this.fails.clear();
+  }
+
+  private sweep(now: number): void {
+    for (const m of [this.gets, this.fails]) {
+      for (const [k, t] of m) if (now - t > this.ttl) m.delete(k);
+    }
+  }
 }
