@@ -11,8 +11,8 @@ export class DownloadCancelled extends Error {
 export const PREFETCH = 2;
 const SPEED_WINDOW_MS = 5000;
 const MSG_GONE = "the file has expired or was deleted";
-const MSG_CORRUPT = "file is corrupt or incomplete";
-const MSG_DECRYPT = "could not decrypt: the file was changed or the key is wrong";
+export const MSG_CORRUPT = "file is corrupt or incomplete";
+export const MSG_DECRYPT = "could not decrypt: the file was changed or the key is wrong";
 const defaultSleep = (ms) => new Promise((r) => setTimeout(r, ms));
 export function chunkStream(o) {
     const { key, rid, meta } = o;

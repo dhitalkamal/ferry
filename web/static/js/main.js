@@ -1,5 +1,9 @@
 import { b64uDecode, checkCommitment, commitment, confirmCode, decrypt, decryptPresence, encrypt, encryptPresence, exportRoomKey, generateRoomKey, importRoomKey, makeGrant, makeRequest, openGrant, } from "./crypto.js";
 import { FileShare } from "./files.js";
+import { LocalShare } from "./localfiles.js";
+import { bindLocalSettings } from "./localview.js";
+import { RtcManager } from "./rtc.js";
+import { pastedFiles } from "./pastefiles.js";
 import { decide } from "./keyplan.js";
 import { ASK_KEY, AutoJoinLimiter, JoinWatch, acceptAuto, decide as decideJoin, readAsk, writeAsk } from "./autojoin.js";
 import { NAME_KEY, buildKeyRequest, defaultName, parseKeyRequest, sanitizeName } from "./names.js";
@@ -197,6 +201,44 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
             download: el("preview-download"),
         },
     });
+    // same-network transfers: the hub only relays sealed signals
+    let selfId = "";
+    const rtc = new RtcManager({
+        self: () => selfId,
+        rid: () => rid,
+        key: () => roomKey,
+        send: (to, data) => void socket.send({ type: "rtc", from: "", to, data }),
+    });
+    const local = new LocalShare({
+        box: el("local-box"),
+        list: el("local-list"),
+        rtc,
+        key: () => roomKey,
+        rid: () => rid,
+        self: () => selfId,
+        peers: () => peers,
+        nameOf: (id) => names.get(id) ?? "",
+        send: (type, data) => socket.send({ type, from: "", data }),
+        say,
+        uploadNow: (f) => share.uploadNow(f),
+    }, localStorage);
+    share.routeFile = (f) => local.take(f);
+    // Cmd/Ctrl+V with an image or file and no text shares it as a file
+    document.addEventListener("paste", (ev) => {
+        const files = pastedFiles(ev.clipboardData);
+        if (files.length === 0)
+            return;
+        ev.preventDefault();
+        if (!roomKey)
+            return say("waiting for the room key; files cannot be shared yet");
+        share.addFiles(files);
+        const one = files[0].type.startsWith("image/") ? "Sharing pasted image" : "Sharing pasted file";
+        ok(files.length === 1 ? one : `Sharing ${files.length} pasted files`);
+    });
+    const localOn = el("local-on");
+    const localEnc = el("local-enc");
+    if (localOn && localEnc)
+        bindLocalSettings(localOn, localEnc, localStorage);
     const parseEntry = (data) => {
         try {
             const e = JSON.parse(data);
@@ -260,8 +302,10 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
                 const before = peers;
                 peers = Number(m.data) || 1;
                 peersKnown = true;
-                if (peers > before)
+                if (peers > before) {
                     sendPresenceSoon();
+                    local.peersUp();
+                }
                 paintDevices();
                 refreshStatus(true);
                 if (keyReady)
@@ -273,7 +317,18 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
             else if (m.type === "presence") {
                 void onPresence(m.from, m.data);
             }
+            else if (m.type === "rtc") {
+                void rtc.onSignal(m.from, m.data);
+            }
+            else if (m.type === "local-file") {
+                void local.onLocalFile(m.from, m.data);
+            }
+            else if (m.type === "local-gone") {
+                void local.onLocalGone(m.from, m.data);
+            }
             else if (m.type === "left") {
+                rtc.drop(m.from);
+                local.dropFrom(m.from);
                 names.delete(m.from);
                 rawPresence.delete(m.from);
                 paintDevices();
@@ -289,6 +344,8 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
             }
             else if (m.type === "hello") {
                 rid = m.data;
+                selfId = m.from;
+                local.onHello(rid);
                 peersKnown = false;
                 names.clear();
                 rawPresence.clear();
@@ -335,6 +392,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
         else
             joinWatch.reset();
         share.setKey(key, raw);
+        local.setKey(key, raw);
         clip.readOnly = key === null;
         copyBtn.disabled = key === null;
         clearBtn.disabled = key === null;
@@ -387,6 +445,7 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
             names.set(from, name);
             rawPresence.delete(from);
             paintDevices();
+            local.render();
         }
         catch {
             // wrong room or key: ignore

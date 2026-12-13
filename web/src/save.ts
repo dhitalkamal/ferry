@@ -19,6 +19,8 @@ export interface SaveOpts {
   meta: FileMeta;
   signal: AbortSignal;
   onProgress: (p: DownloadProgress) => void;
+  // replaces the server download; used for local transfers
+  source?: (signal: AbortSignal) => ReadableStream<Uint8Array<ArrayBuffer>>;
 }
 
 export type SaveResult = "saved" | "cancelled";
@@ -42,6 +44,8 @@ const streamOpts = (o: SaveOpts, signal: AbortSignal) => ({
   signal,
   onProgress: o.onProgress,
 });
+
+const makeStream = (o: SaveOpts, signal: AbortSignal) => (o.source ? o.source(signal) : chunkStream(streamOpts(o, signal)));
 
 // The caller must invoke this straight from the click handler: the picker
 // needs the user gesture, so nothing may be awaited before it.
@@ -71,7 +75,7 @@ async function saveWithPicker(o: SaveOpts, pick: Picker): Promise<SaveResult> {
     throw err;
   }
   const writable = await handle.createWritable();
-  await chunkStream(streamOpts(o, o.signal)).pipeTo(writable, { signal: o.signal });
+  await makeStream(o, o.signal).pipeTo(writable, { signal: o.signal });
   return "saved";
 }
 
@@ -93,7 +97,7 @@ async function saveViaWorker(o: SaveOpts, sw: ServiceWorker): Promise<SaveResult
   const inner = new AbortController();
   const relay = () => inner.abort();
   o.signal.addEventListener("abort", relay);
-  const reader = chunkStream(streamOpts(o, inner.signal)).getReader();
+  const reader = makeStream(o, inner.signal).getReader();
 
   let iframe: HTMLIFrameElement | null = null;
   let ping: number | undefined;
@@ -196,7 +200,7 @@ async function saveViaWorker(o: SaveOpts, sw: ServiceWorker): Promise<SaveResult
 async function saveAsBlob(o: SaveOpts): Promise<SaveResult> {
   if (o.meta.size > BLOB_LIMIT) throw new UserError(TOO_LARGE);
   const parts: Uint8Array<ArrayBuffer>[] = [];
-  const reader = chunkStream(streamOpts(o, o.signal)).getReader();
+  const reader = makeStream(o, o.signal).getReader();
   for (;;) {
     const r = await reader.read();
     if (r.done) break;
