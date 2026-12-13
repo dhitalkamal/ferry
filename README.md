@@ -104,6 +104,8 @@ To forget: open the Devices sheet (tap the device count) and press "Forget this 
 
 Other buttons on the clipboard bar: Paste reads your system clipboard (the browser may ask permission; if it refuses, long-press the box and paste), and History restores an earlier text. Images up to 8 MiB show a small preview in the file list; tap it for the full image.
 
+Cmd+V / Ctrl+V with an image (a screenshot) or a copied file in the clipboard shares it as a file. A paste that also has text stays a text paste.
+
 ## Device names
 
 Each device has a name, stored in the browser as `ferry:name`. It starts as a guess from the browser ("iPhone", "iPad", "Android phone", "Android tablet", "Mac", "Windows PC", "Linux PC", or "This device"). Click the device count in the header to open the Devices sheet. There you can edit the name (1 to 32 characters) and see the other devices by name.

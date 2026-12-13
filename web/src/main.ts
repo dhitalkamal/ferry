@@ -19,6 +19,7 @@ import { FileShare, type FileEntry } from "./files.js";
 import { LocalShare } from "./localfiles.js";
 import { bindLocalSettings } from "./localview.js";
 import { RtcManager } from "./rtc.js";
+import { pastedFiles } from "./pastefiles.js";
 import { decide } from "./keyplan.js";
 import { ASK_KEY, AutoJoinLimiter, JoinWatch, acceptAuto, decide as decideJoin, readAsk, writeAsk } from "./autojoin.js";
 import { NAME_KEY, buildKeyRequest, defaultName, parseKeyRequest, sanitizeName } from "./names.js";
@@ -277,6 +278,17 @@ if (clip && status && linkBtn && leaveBtn && panel && codeEl && timerEl && qrCan
     localStorage,
   );
   share.routeFile = (f) => local.take(f);
+
+  // Cmd/Ctrl+V with an image or file and no text shares it as a file
+  document.addEventListener("paste", (ev) => {
+    const files = pastedFiles(ev.clipboardData);
+    if (files.length === 0) return;
+    ev.preventDefault();
+    if (!roomKey) return say("waiting for the room key; files cannot be shared yet");
+    share.addFiles(files);
+    const one = files[0].type.startsWith("image/") ? "Sharing pasted image" : "Sharing pasted file";
+    ok(files.length === 1 ? one : `Sharing ${files.length} pasted files`);
+  });
   const localOn = el<HTMLInputElement>("local-on");
   const localEnc = el<HTMLInputElement>("local-enc");
   if (localOn && localEnc) bindLocalSettings(localOn, localEnc, localStorage);
